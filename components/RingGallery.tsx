@@ -4,6 +4,8 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -28,8 +30,7 @@ import {
   type RingTile,
   type RingView,
 } from "@/lib/ringLayout";
-
-type Viewport = { width: number; height: number };
+import type { GalleryViewHandle, PieceRect, Viewport } from "@/lib/transitionTypes";
 
 type Tween = {
   from: RingPose;
@@ -98,17 +99,34 @@ type RingGalleryProps = {
   requestedWork: string | null;
   /** Called with the open work's id (or null) whenever focus changes here. */
   onFocusChange: (workId: string | null) => void;
+  /** Shared viewport measurement from GalleryApp so switches have zero blank frame. */
+  viewport?: Viewport | null;
+  /** Imperative handle for snapshots, live targets, and transition handoff. */
+  handleRef?: React.RefObject<GalleryViewHandle | null>;
+  /** Start visually hidden while TransitionStage animates pieces into place. */
+  startHidden?: boolean;
+  /** Skip the legacy fade-in intro when TransitionStage drives entry/morphs. */
+  skipBuiltInIntro?: boolean;
 };
 
-export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) {
+export function RingGallery({
+  requestedWork,
+  onFocusChange,
+  viewport: externalViewport,
+  handleRef,
+  startHidden = false,
+  skipBuiltInIntro = false,
+}: RingGalleryProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLDivElement>(null);
 
-  const [viewport, setViewport] = useState<Viewport | null>(null);
+  const [measuredViewport, setMeasuredViewport] = useState<Viewport | null>(null);
+  const viewport = externalViewport ?? measuredViewport;
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [hintVisible, setHintVisible] = useState(true);
   const [isSpinning, setIsSpinning] = useState(false);
+  const [transitionActive, setTransitionActiveState] = useState(startHidden);
 
   const compact = (viewport?.width ?? 1200) < 640;
   const view = useMemo(
@@ -131,7 +149,9 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
   const focusAmountsRef = useRef(new Map<string, number>());
   const hoverAmountsRef = useRef(new Map<string, number>());
   const tweenRef = useRef<Tween | null>(null);
-  const introRef = useRef(0);
+  const introRef = useRef(skipBuiltInIntro ? 1 : 0);
+  const transitionActiveRef = useRef(startHidden);
+  const initialFocusHandledRef = useRef(false);
   const clockRef = useRef(0);
   const dirtyRef = useRef(true);
   const lastInteractionRef = useRef(0);
@@ -139,6 +159,7 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
   const focusedKeyRef = useRef<string | null>(null);
   const hoveredKeyRef = useRef<string | null>(null);
   const elementsRef = useRef(new Map<string, HTMLButtonElement>());
+  const imagesRef = useRef(new Map<string, HTMLImageElement>());
   const appliedWidthRef = useRef(new Map<string, number>());
   const appliedInteractiveRef = useRef(new Map<string, boolean>());
   const appliedLayerRef = useRef(new Map<string, number>());
@@ -158,7 +179,7 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
     onFocusChangeRef.current = onFocusChange;
   }, [onFocusChange]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!viewport || !view) return;
     const first = viewRef.current === null;
     tilesRef.current = tiles;
@@ -170,8 +191,33 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
       restPitchRef.current = pitch;
       if (first) poseRef.current = { ...poseRef.current, pitch };
     }
+    // If mounted with a work already open (e.g. switching views while focused),
+    // snap straight to its open pose so the morph lands directly on it.
+    if (!initialFocusHandledRef.current && tiles.length > 0) {
+      initialFocusHandledRef.current = true;
+      if (requestedWork && skipBuiltInIntro) {
+        const copy = frontTile(
+          tiles.filter((tile) => tile.id === requestedWork),
+          poseRef.current.yaw,
+        );
+        if (copy) {
+          restPitchRef.current = pitch;
+          poseRef.current = {
+            yaw: yawToFront(copy.angle),
+            pitch: FOCUS_PITCH,
+            dolly: view.radius * 0.3,
+          };
+          dollyTargetRef.current = view.radius * 0.3;
+          focusAmountsRef.current.clear();
+          focusAmountsRef.current.set(copy.key, 1);
+          focusedKeyRef.current = copy.key;
+          setFocusedKey(copy.key);
+          setHintVisible(false);
+        }
+      }
+    }
     dirtyRef.current = true;
-  }, [tiles, view, viewport]);
+  }, [requestedWork, skipBuiltInIntro, tiles, view, viewport]);
 
   // Follow the URL: open the requested work (its copy nearest the front), or
   // return to the overview when it's cleared (e.g. the Back button).
@@ -422,21 +468,113 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
     [],
   );
 
-  // Measure; tiles render only after this so server and client markup match.
+  const computePieceRects = useCallback((): PieceRect[] => {
+    const view = viewRef.current;
+    const list = tilesRef.current;
+    const { width: vw, height: vh } = viewportSizeRef.current;
+    if (!view || list.length === 0 || vw < 20) return [];
+
+    const r = view.radius;
+    const intro = easeOutCubic(introRef.current);
+    const pose = {
+      ...poseRef.current,
+      yaw: poseRef.current.yaw - (1 - intro) * INTRO_SPIN,
+    };
+    const amplitude = RELIEF * r * intro;
+    const crestLift = amplitude * swell(clockRef.current);
+    const amounts = focusAmountsRef.current;
+    const focused = focusedKeyRef.current;
+    const hovered = focused === null ? hoveredKeyRef.current : null;
+    let dim = 0;
+    for (const value of amounts.values()) dim = Math.max(dim, value);
+
+    const p: Projected = { x: 0, y: 0, side: 0, depth: 0, scale: 1 };
+    const out: PieceRect[] = [];
+
+    for (const tile of list) {
+      project(
+        Math.sin(tile.angle) * r,
+        -tile.crest * crestLift - r * 0.03,
+        Math.cos(tile.angle) * r,
+        pose,
+        view,
+        p,
+      );
+      const facing = (p.side / r + 1) / 2;
+      const amount = amounts.get(tile.key) ?? 0;
+      const hover = tile.key === hovered ? hoverAmountsRef.current.get(tile.key) ?? 0 : 0;
+
+      const restWidth = tile.tileWidth * p.scale * (1 + HOVER_LIFT * hover);
+      const restCenterY = p.y - restWidth / tile.aspect / 2 - hover * 6;
+      const width = lerp(restWidth, tile.focusWidth, amount);
+      const height = width / tile.aspect;
+      const cx = lerp(p.x, vw / 2, amount);
+      const cy = lerp(restCenterY, vh / 2 - (compactRef.current ? 8 : 18), amount);
+
+      const restingOpacity =
+        (0.28 + 0.72 * smoothstep(facing * 1.15)) * (1 - FOCUS_DIM * (dim - amount));
+      const opacity = lerp(restingOpacity, 1, amount) * smoothstep((intro - 0.3) / 0.6);
+
+      out.push({
+        workId: tile.id,
+        key: tile.key,
+        cx,
+        cy,
+        width,
+        height,
+        opacity,
+        depth: p.depth,
+        radius: 1,
+        shadow: 1,
+        focused: tile.key === focused,
+        order: tile.index,
+        image: imagesRef.current.get(tile.key),
+      });
+    }
+    return out;
+  }, []);
+
+  useImperativeHandle(
+    handleRef,
+    () => ({
+      captureSnapshot: computePieceRects,
+      getTargets: computePieceRects,
+      setTransitionActive(active: boolean) {
+        transitionActiveRef.current = active;
+        setTransitionActiveState(active);
+        if (viewportRef.current) {
+          viewportRef.current.classList.toggle("is-transition-hidden", active);
+        }
+        if (!active) {
+          paint(0);
+          dirtyRef.current = true;
+        }
+      },
+      onTransitionComplete() {
+        lastInteractionRef.current = performance.now();
+        paint(0);
+        dirtyRef.current = true;
+      },
+    }),
+    [computePieceRects, paint],
+  );
+
+  // Measure when standalone; when GalleryApp provides `viewport`, skip duplicate observer.
   useEffect(() => {
+    if (externalViewport !== undefined) return;
     const el = viewportRef.current;
     if (!el) return;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      setViewport({
+      setMeasuredViewport({
         width: entry.contentRect.width,
         height: entry.contentRect.height,
       });
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [externalViewport]);
 
   useEffect(() => {
     const query = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -464,7 +602,7 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
       dirtyRef.current = false;
 
       // The pieces bob on a slow swell, so it repaints every frame unless motion is reduced.
-      if (!reduced && viewRef.current) {
+      if (!reduced && viewRef.current && !transitionActiveRef.current) {
         clockRef.current += dt;
         dirty = true;
       }
@@ -500,7 +638,7 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
           dollyTargetRef.current = poseRef.current.dolly;
         }
         dirty = true;
-      } else if (!dragRef.current && !pinchRef.current) {
+      } else if (!dragRef.current && !pinchRef.current && !transitionActiveRef.current) {
         const velocity = velocityRef.current;
         const speed = Math.hypot(velocity.yaw, velocity.pitch);
         let next = pose;
@@ -819,10 +957,16 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
   }, []);
 
   const register = useCallback((key: string, el: HTMLButtonElement | null) => {
+    const image = el?.querySelector<HTMLImageElement>("img.canvas-work-image");
     if (el) {
       elementsRef.current.set(key, el);
     } else {
       elementsRef.current.delete(key);
+    }
+    if (image) {
+      imagesRef.current.set(key, image);
+    } else {
+      imagesRef.current.delete(key);
     }
     appliedWidthRef.current.delete(key);
     appliedInteractiveRef.current.delete(key);
@@ -845,7 +989,7 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
     <>
       <div
         ref={viewportRef}
-        className={`canvas-viewport ring-viewport${isSpinning ? " is-panning" : ""}${focusedTile ? " is-focused" : ""}`}
+        className={`canvas-viewport ring-viewport${isSpinning ? " is-panning" : ""}${focusedTile ? " is-focused" : ""}${transitionActive ? " is-transition-hidden" : ""}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={endPointer}
@@ -896,7 +1040,7 @@ export function RingGallery({ requestedWork, onFocusChange }: RingGalleryProps) 
           : ""}
       </p>
 
-      {hoveredTile ? (
+      {transitionActive ? null : hoveredTile ? (
         <p key={hoveredTile.key} className="canvas-hint orb-hover-label" aria-hidden="true">
           {hoveredTile.title}
           <span className="orb-hover-year">{hoveredTile.year}</span>
