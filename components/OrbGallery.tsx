@@ -4,6 +4,8 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -35,9 +37,9 @@ import {
   SPIN_PITCH_LIMIT,
   type OrbTile,
 } from "@/lib/orbLayout";
+import type { GalleryViewHandle, PieceRect, Viewport } from "@/lib/transitionTypes";
 
 type OrbPose = { pitch: number; yaw: number; dolly: number };
-type Viewport = { width: number; height: number };
 
 type Tween = {
   from: OrbPose;
@@ -117,9 +119,24 @@ type OrbGalleryProps = {
   requestedWork: string | null;
   /** Called with the open work's id (or null) whenever focus changes here. */
   onFocusChange: (workId: string | null) => void;
+  /** Shared viewport measurement from GalleryApp so switches have zero blank frame. */
+  viewport?: Viewport | null;
+  /** Imperative handle for snapshots, live targets, and transition handoff. */
+  handleRef?: React.RefObject<GalleryViewHandle | null>;
+  /** Start visually hidden while TransitionStage animates pieces into place. */
+  startHidden?: boolean;
+  /** Skip the legacy scale-in intro when TransitionStage drives entry/morphs. */
+  skipBuiltInIntro?: boolean;
 };
 
-export function OrbGallery({ requestedWork, onFocusChange }: OrbGalleryProps) {
+export function OrbGallery({
+  requestedWork,
+  onFocusChange,
+  viewport: externalViewport,
+  handleRef,
+  startHidden = false,
+  skipBuiltInIntro = false,
+}: OrbGalleryProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<OrbRenderer | null>(null);
@@ -127,11 +144,13 @@ export function OrbGallery({ requestedWork, onFocusChange }: OrbGalleryProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLDivElement>(null);
 
-  const [viewport, setViewport] = useState<Viewport | null>(null);
+  const [measuredViewport, setMeasuredViewport] = useState<Viewport | null>(null);
+  const viewport = externalViewport ?? measuredViewport;
   const [focusedKey, setFocusedKey] = useState<string | null>(null);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
   const [hintVisible, setHintVisible] = useState(true);
   const [isSpinning, setIsSpinning] = useState(false);
+  const [transitionActive, setTransitionActiveState] = useState(startHidden);
 
   const shape = useMemo(
     () => (viewport ? orbShape(viewport.width, viewport.height) : null),
@@ -158,7 +177,9 @@ export function OrbGallery({ requestedWork, onFocusChange }: OrbGalleryProps) {
   const hoverAmountsRef = useRef(new Map<string, number>());
   const arcAmountsRef = useRef(new Map<string, number>());
   const tweenRef = useRef<Tween | null>(null);
-  const introRef = useRef(0);
+  const introRef = useRef(skipBuiltInIntro ? 1 : 0);
+  const transitionActiveRef = useRef(startHidden);
+  const initialFocusHandledRef = useRef(false);
   const dirtyRef = useRef(true);
   const lastInteractionRef = useRef(0);
   const reducedMotionRef = useRef(false);
@@ -184,12 +205,38 @@ export function OrbGallery({ requestedWork, onFocusChange }: OrbGalleryProps) {
     onFocusChangeRef.current = onFocusChange;
   }, [onFocusChange]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     tilesRef.current = tiles;
     radiusRef.current = radius;
     if (viewport) viewportSizeRef.current = viewport;
+    if (!initialFocusHandledRef.current && tiles.length > 0 && radius > 0) {
+      initialFocusHandledRef.current = true;
+      if (requestedWork && skipBuiltInIntro) {
+        const { pitch, yaw } = poseRef.current;
+        const copy = frontTile(
+          tiles.filter((tile) => tile.id === requestedWork),
+          pitch,
+          yaw,
+        );
+        if (copy) {
+          const target = rotationToFront(copy.x, copy.y, copy.z);
+          const dolly = focusDolly(radius);
+          poseRef.current = {
+            pitch: clampPitch(target.pitch, PITCH_LIMIT),
+            yaw: target.yaw,
+            dolly,
+          };
+          dollyTargetRef.current = dolly;
+          focusAmountsRef.current.clear();
+          focusAmountsRef.current.set(copy.key, 1);
+          focusedKeyRef.current = copy.key;
+          setFocusedKey(copy.key);
+          setHintVisible(false);
+        }
+      }
+    }
     dirtyRef.current = true;
-  }, [radius, tiles, viewport]);
+  }, [radius, requestedWork, skipBuiltInIntro, tiles, viewport]);
 
   // Follow the URL: open the requested work (its copy nearest the front), or
   // return to the overview when it's cleared (e.g. the Back button).
@@ -536,21 +583,148 @@ export function OrbGallery({ requestedWork, onFocusChange }: OrbGalleryProps) {
     return settling;
   }, []);
 
-  // Measure; tiles render only after this so server and client markup match.
+  const computePieceRects = useCallback((): PieceRect[] => {
+    const list = tilesRef.current;
+    const r = radiusRef.current;
+    const { width: vw, height: vh } = viewportSizeRef.current;
+    if (list.length === 0 || r === 0 || vw < 20) return [];
+
+    const { pitch, dolly } = poseRef.current;
+    const intro = easeOutCubic(introRef.current);
+    const yaw = poseRef.current.yaw - (1 - intro) * INTRO_SPIN;
+    const spread = 0.55 + 0.45 * intro;
+    const amounts = focusAmountsRef.current;
+    const focused = focusedKeyRef.current;
+    const hovered = focused === null ? hoveredKeyRef.current : null;
+
+    let topKey: string | null = null;
+    let top = 0;
+    let runnerUp = 0;
+    for (const [key, value] of amounts) {
+      if (value > top) {
+        runnerUp = top;
+        top = value;
+        topKey = key;
+      } else {
+        runnerUp = Math.max(runnerUp, value);
+      }
+    }
+
+    const rigSteps: TransformStep[] = [{ op: "translate", x: 0, y: 0, z: dolly }];
+    const stageSteps: TransformStep[] = [
+      { op: "rotateX", angle: pitch },
+      { op: "rotateY", angle: yaw },
+      { op: "scale", s: spread },
+    ];
+    const camera = toMatrix([...rigSteps, ...stageSteps]);
+    const out: PieceRect[] = [];
+
+    for (let i = 0; i < list.length; i += 1) {
+      const tile = list[i]!;
+      const normal = facingDirection(tile.lon, tile.lat);
+      const facing = (rotatePoint(normal.x, normal.y, normal.z, pitch, yaw).z + 1) / 2;
+      const amount = amounts.get(tile.key) ?? 0;
+      const hover = tile.key === hovered ? hoverAmountsRef.current.get(tile.key) ?? 0 : 0;
+      const arc = arcAmountsRef.current.get(tile.key) ?? 0;
+
+      const resting = tile.tileWidth * (1 + HOVER_LIFT * hover);
+      const width = lerp(resting, tile.focusWidth, amount);
+      const shade = tile.key === topKey ? runnerUp : top;
+      const fade = Math.max(0, (shade - DIM_FLATTEN) / (1 - DIM_FLATTEN));
+      const restingOpacity = facingOpacity(facing) * (1 - FOCUS_DIM * fade);
+      const opacity = lerp(restingOpacity, 1, amount) * Math.min(1, intro * 1.25);
+
+      const peel = 1 - (1 - amount) ** 3;
+      const bend =
+        (1 - peel) *
+        (amount > 0 ? 1 - smoothstep(shade / DIM_FLATTEN) : 1) *
+        smoothstep((intro - 0.45) / 0.55);
+
+      const layoutWidth = amount > 0 ? tile.focusWidth : tile.tileWidth;
+      const layoutHeight = layoutWidth / tile.aspect;
+      const scale = width / layoutWidth;
+      const rise =
+        focusRise(r) * peel +
+        r * (HOP_ARC * arc * Math.sin(Math.PI * amount) + HOVER_RISE * hover * (1 - peel));
+      const lat = lerp(tile.lat, tile.openLat, peel);
+      const tileSteps: TransformStep[] = [
+        { op: "translate", x: tile.x, y: tile.y, z: tile.z },
+        { op: "rotateY", angle: tile.lon },
+        { op: "rotateX", angle: lat },
+        { op: "translate", x: 0, y: 0, z: rise },
+        { op: "scale", s: scale },
+      ];
+      const matrix = toMatrix(tileSteps, camera);
+      const vz = matrix[14]!;
+      const pScale = perspectiveScale(vz);
+      const matScale = Math.hypot(matrix[0]!, matrix[1]!, matrix[2]!) || 1;
+      const isFlatOpen = amount > 0 && bend < FLAT_BEND;
+
+      out.push({
+        workId: tile.id,
+        key: tile.key,
+        cx: vw / 2 + matrix[12]! * pScale,
+        cy: vh / 2 + matrix[13]! * pScale,
+        width: layoutWidth * matScale * pScale,
+        height: layoutHeight * matScale * pScale,
+        opacity,
+        depth: vz,
+        matrix,
+        localWidth: layoutWidth,
+        localHeight: layoutHeight,
+        curveX: (bend * scale * tile.curveX) / (1 + rise * tile.curveX),
+        curveY: (bend * scale * tile.curveY) / (1 + rise * tile.curveY),
+        radius: isFlatOpen ? 1 : 0,
+        shadow: isFlatOpen ? 1 : 0,
+        focused: tile.key === focused,
+        order: i,
+        image: imagesRef.current.get(tile.key),
+      });
+    }
+    return out;
+  }, []);
+
+  useImperativeHandle(
+    handleRef,
+    () => ({
+      captureSnapshot: computePieceRects,
+      getTargets: computePieceRects,
+      setTransitionActive(active: boolean) {
+        transitionActiveRef.current = active;
+        setTransitionActiveState(active);
+        if (viewportRef.current) {
+          viewportRef.current.classList.toggle("is-transition-hidden", active);
+        }
+        if (!active) {
+          paint(0);
+          dirtyRef.current = true;
+        }
+      },
+      onTransitionComplete() {
+        lastInteractionRef.current = performance.now();
+        paint(0);
+        dirtyRef.current = true;
+      },
+    }),
+    [computePieceRects, paint],
+  );
+
+  // Measure when standalone; when GalleryApp provides `viewport`, skip duplicate observer.
   useEffect(() => {
+    if (externalViewport !== undefined) return;
     const el = viewportRef.current;
     if (!el) return;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
-      setViewport({
+      setMeasuredViewport({
         width: entry.contentRect.width,
         height: entry.contentRect.height,
       });
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [externalViewport]);
 
   // Without WebGL 2 (or while its context is lost) pieces show their own flat images.
   useEffect(() => {
@@ -628,7 +802,7 @@ export function OrbGallery({ requestedWork, onFocusChange }: OrbGalleryProps) {
           dollyTargetRef.current = poseRef.current.dolly;
         }
         dirty = true;
-      } else if (!dragRef.current && !pinchRef.current) {
+      } else if (!dragRef.current && !pinchRef.current && !transitionActiveRef.current) {
         const velocity = velocityRef.current;
         const speed = Math.hypot(velocity.pitch, velocity.yaw);
         let next = pose;
@@ -976,7 +1150,7 @@ export function OrbGallery({ requestedWork, onFocusChange }: OrbGalleryProps) {
     <>
       <div
         ref={viewportRef}
-        className={`canvas-viewport orb-viewport${isSpinning ? " is-panning" : ""}${focusedTile ? " is-focused" : ""}`}
+        className={`canvas-viewport orb-viewport${isSpinning ? " is-panning" : ""}${focusedTile ? " is-focused" : ""}${transitionActive ? " is-transition-hidden" : ""}`}
         style={{ perspective: `${ORB_PERSPECTIVE}px` }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -1031,7 +1205,7 @@ export function OrbGallery({ requestedWork, onFocusChange }: OrbGalleryProps) {
           : ""}
       </p>
 
-      {hoveredTile ? (
+      {transitionActive ? null : hoveredTile ? (
         <p key={hoveredTile.key} className="canvas-hint orb-hover-label" aria-hidden="true">
           {hoveredTile.title}
           <span className="orb-hover-year">{hoveredTile.year}</span>

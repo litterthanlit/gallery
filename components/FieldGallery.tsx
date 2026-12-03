@@ -5,6 +5,8 @@ import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -35,14 +37,21 @@ import {
   workIdOf,
   type FieldItem,
 } from "@/lib/fieldLayout";
-
-type Viewport = { width: number; height: number };
+import type { GalleryViewHandle, PieceRect, Viewport } from "@/lib/transitionTypes";
 
 type FieldGalleryProps = {
   /** Work id from the URL to open (null = overview). */
   requestedWork: string | null;
   /** Called with the open work's id (or null) whenever focus changes here. */
   onFocusChange: (workId: string | null) => void;
+  /** Shared viewport measurement from GalleryApp so switches have zero blank frame. */
+  viewport?: Viewport | null;
+  /** Imperative handle for snapshots, live targets, and transition handoff. */
+  handleRef?: React.RefObject<GalleryViewHandle | null>;
+  /** Start visually hidden while TransitionStage animates pieces into place. */
+  startHidden?: boolean;
+  /** Skip the legacy fade-in when TransitionStage drives entry/morphs. */
+  skipBuiltInIntro?: boolean;
 };
 
 const FOCUS_DURATION = 620;
@@ -92,6 +101,7 @@ type FieldPieceProps = {
   focused: boolean;
   tileSizes: string;
   onSelect: (id: string) => void;
+  registerImage: (itemId: string, workId: string, el: HTMLButtonElement | null) => void;
 };
 
 const FieldPiece = memo(function FieldPiece({
@@ -99,9 +109,14 @@ const FieldPiece = memo(function FieldPiece({
   focused,
   tileSizes,
   onSelect,
+  registerImage,
 }: FieldPieceProps) {
   return (
     <button
+      ref={(el) => {
+        registerImage(item.id, item.workId, el);
+        return () => registerImage(item.id, item.workId, null);
+      }}
       type="button"
       className={`field-item${focused ? " is-focused" : ""}`}
       style={{
@@ -128,24 +143,66 @@ const FieldPiece = memo(function FieldPiece({
   );
 });
 
-export function FieldGallery({ requestedWork, onFocusChange }: FieldGalleryProps) {
+export function FieldGallery({
+  requestedWork,
+  onFocusChange,
+  viewport: externalViewport,
+  handleRef,
+  startHidden = false,
+  skipBuiltInIntro = false,
+}: FieldGalleryProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const worldRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLDivElement>(null);
   const layout = useMemo(() => createFieldLayout(works), []);
 
-  const [viewport, setViewport] = useState<Viewport | null>(null);
-  const [items, setItems] = useState<FieldItem[]>([]);
-  const [focusedId, setFocusedId] = useState<string | null>(null);
-  const [hintVisible, setHintVisible] = useState(true);
-  const [isPanning, setIsPanning] = useState(false);
+  const [measuredViewport, setMeasuredViewport] = useState<Viewport | null>(null);
+  const viewport = externalViewport ?? measuredViewport;
+  const initialMount = useMemo(() => {
+    if (!externalViewport || externalViewport.width < 40 || externalViewport.height < 40) {
+      return null;
+    }
+    const home = overviewScale(externalViewport.width);
+    const start = homePoint(externalViewport.width);
+    let cam = cameraCenteredOn(start.x, start.y, home, externalViewport);
+    let focusedItem: FieldItem | null = null;
+    if (requestedWork && skipBuiltInIntro) {
+      const item = nearestPlacement(layout, requestedWork, start.x, start.y);
+      if (item) {
+        const compactView = externalViewport.width < 640;
+        cam = fitRect(
+          { x: item.x, y: item.y, width: item.displayWidth, height: item.displayHeight },
+          externalViewport.width,
+          externalViewport.height,
+          compactView ? 24 : 56,
+          compactView ? 0.92 : 0.58,
+        );
+        cam.y -= 18;
+        focusedItem = item;
+      }
+    }
+    const nearby = itemsInRect(layout, viewRect(cam, externalViewport, OVERSCAN));
+    return { home, cam, focusedItem, nearby };
+    // Only used to seed initial state on mount when switching views.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const cameraRef = useRef<Camera>({ x: 0, y: 0, scale: 1 });
-  const viewportSizeRef = useRef<Viewport>({ width: 0, height: 0 });
-  const homeScaleRef = useRef(1);
-  const itemsKeyRef = useRef("");
-  const focusedIdRef = useRef<string | null>(null);
-  const focusedItemRef = useRef<FieldItem | null>(null);
+  const [items, setItems] = useState<FieldItem[]>(() => initialMount?.nearby ?? []);
+  const [focusedId, setFocusedId] = useState<string | null>(() => initialMount?.focusedItem?.id ?? null);
+  const [hintVisible, setHintVisible] = useState(() => !initialMount?.focusedItem);
+  const [isPanning, setIsPanning] = useState(false);
+  const [transitionActive, setTransitionActiveState] = useState(startHidden);
+
+  const cameraRef = useRef<Camera>(initialMount?.cam ?? { x: 0, y: 0, scale: 1 });
+  const viewportSizeRef = useRef<Viewport>(externalViewport ?? { width: 0, height: 0 });
+  const homeScaleRef = useRef(initialMount?.home ?? 1);
+  const initializedRef = useRef(initialMount !== null);
+  const transitionActiveRef = useRef(startHidden);
+  const itemsKeyRef = useRef(initialMount ? initialMount.nearby.map((i) => i.id).join("|") : "");
+  const focusedIdRef = useRef<string | null>(initialMount?.focusedItem?.id ?? null);
+  const focusedItemRef = useRef<FieldItem | null>(initialMount?.focusedItem ?? null);
+  const itemImagesRef = useRef(new Map<string, HTMLImageElement>());
+  const workImagesRef = useRef(new Map<string, HTMLImageElement>());
   const tweenRef = useRef<number | null>(null);
   const inertiaRef = useRef<number | null>(null);
   const velocityRef = useRef({ x: 0, y: 0 });
@@ -168,6 +225,19 @@ export function FieldGallery({ requestedWork, onFocusChange }: FieldGalleryProps
   useEffect(() => {
     onFocusChangeRef.current = onFocusChange;
   }, [onFocusChange]);
+
+  const registerImage = useCallback(
+    (itemId: string, workId: string, el: HTMLButtonElement | null) => {
+      const img = el?.querySelector<HTMLImageElement>("img.canvas-work-image");
+      if (img) {
+        itemImagesRef.current.set(itemId, img);
+        workImagesRef.current.set(workId, img);
+      } else {
+        itemImagesRef.current.delete(itemId);
+      }
+    },
+    [],
+  );
 
   /** Keep the caption pinned under the open piece, in screen space. */
   const placeTitle = useCallback(() => {
@@ -348,31 +418,90 @@ export function FieldGallery({ requestedWork, onFocusChange }: FieldGalleryProps
     [findItem, focusItem, unfocus],
   );
 
-  // Measure first; nothing is rendered until then, so SSR and client agree.
+  const computePieceRects = useCallback((): PieceRect[] => {
+    const size = viewportSizeRef.current;
+    if (size.width < 20 || size.height < 20) return [];
+    const cam = cameraRef.current;
+    const focused = focusedIdRef.current;
+    // Include items visible inside the viewport plus a tiny edge margin so pieces
+    // peeking at the edges morph cleanly in and out.
+    const visible = itemsInRect(layout, viewRect(cam, size, 0.08));
+    const out: PieceRect[] = [];
+
+    for (let i = 0; i < visible.length; i += 1) {
+      const item = visible[i]!;
+      const isFocused = item.id === focused;
+      out.push({
+        workId: item.workId,
+        key: item.id,
+        cx: cam.x + (item.x + item.displayWidth / 2) * cam.scale,
+        cy: cam.y + (item.y + item.displayHeight / 2) * cam.scale,
+        width: item.displayWidth * cam.scale,
+        height: item.displayHeight * cam.scale,
+        opacity: focused && !isFocused ? 0.22 : 1,
+        depth: isFocused ? 1000 : 0,
+        radius: 3 * cam.scale,
+        shadow: 1,
+        focused: isFocused,
+        order: i,
+        image: itemImagesRef.current.get(item.id) ?? workImagesRef.current.get(item.workId),
+      });
+    }
+    return out;
+  }, [layout]);
+
+  useImperativeHandle(
+    handleRef,
+    () => ({
+      captureSnapshot: computePieceRects,
+      getTargets: computePieceRects,
+      setTransitionActive(active: boolean) {
+        transitionActiveRef.current = active;
+        setTransitionActiveState(active);
+        if (viewportRef.current) {
+          viewportRef.current.classList.toggle("is-transition-hidden", active);
+        }
+        if (!active) {
+          placeTitle();
+        }
+      },
+      onTransitionComplete() {
+        placeTitle();
+      },
+    }),
+    [computePieceRects, placeTitle],
+  );
+
+  // Sync camera & visible items whenever viewport arrives or resizes.
+  useLayoutEffect(() => {
+    if (!viewport || viewport.width < 40 || viewport.height < 40) return;
+    viewportSizeRef.current = viewport;
+    const home = overviewScale(viewport.width);
+    homeScaleRef.current = home;
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      const start = homePoint(viewport.width);
+      applyCamera(cameraCenteredOn(start.x, start.y, home, viewport));
+    } else {
+      applyCamera(cameraRef.current);
+    }
+  }, [applyCamera, viewport]);
+
+  // Measure when standalone; when GalleryApp provides `viewport`, skip duplicate observer.
   useEffect(() => {
+    if (externalViewport !== undefined) return;
     const el = viewportRef.current;
     if (!el) return;
-    let first = true;
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
       const size = { width: entry.contentRect.width, height: entry.contentRect.height };
       if (size.width < 40 || size.height < 40) return;
-      viewportSizeRef.current = size;
-      const home = overviewScale(size.width);
-      homeScaleRef.current = home;
-      setViewport(size);
-      if (first) {
-        first = false;
-        const start = homePoint(size.width);
-        applyCamera(cameraCenteredOn(start.x, start.y, home, size));
-      } else {
-        applyCamera(cameraRef.current);
-      }
+      setMeasuredViewport(size);
     });
     observer.observe(el);
     return () => observer.disconnect();
-  }, [applyCamera]);
+  }, [externalViewport]);
 
   const measured = viewport !== null;
 
@@ -634,7 +763,7 @@ export function FieldGallery({ requestedWork, onFocusChange }: FieldGalleryProps
     <>
       <div
         ref={viewportRef}
-        className={`canvas-viewport field-viewport${isPanning ? " is-panning" : ""}`}
+        className={`canvas-viewport field-viewport${isPanning ? " is-panning" : ""}${transitionActive ? " is-transition-hidden" : ""}`}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={endPointer}
@@ -654,7 +783,7 @@ export function FieldGallery({ requestedWork, onFocusChange }: FieldGalleryProps
         {viewport ? (
           <div
             ref={attachWorld}
-            className={`field-world${focusedId ? " is-focus-mode" : ""}`}
+            className={`field-world${focusedId ? " is-focus-mode" : ""}${skipBuiltInIntro ? " is-transition-managed" : ""}`}
           >
             {items.map((item) => (
               <FieldPiece
@@ -663,6 +792,7 @@ export function FieldGallery({ requestedWork, onFocusChange }: FieldGalleryProps
                 focused={item.id === focusedId}
                 tileSizes={tileSizes}
                 onSelect={onSelect}
+                registerImage={registerImage}
               />
             ))}
           </div>
@@ -689,7 +819,7 @@ export function FieldGallery({ requestedWork, onFocusChange }: FieldGalleryProps
           : ""}
       </p>
 
-      {hintVisible && !focusedWork ? (
+      {!transitionActive && hintVisible && !focusedWork ? (
         <p className="canvas-hint">
           {compact ? "Drag to wander · tap a piece" : "Drag or scroll to wander · click a piece"}
         </p>
