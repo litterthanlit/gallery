@@ -28,7 +28,7 @@ export type TransitionStageHandle = {
   ) => void;
   captureSnapshot: () => PieceRect[] | null;
   registerPieces: (pieces: PieceRect[]) => void;
-  nudgeComplete: () => void;
+  finish: () => void;
   isActive: () => boolean;
 };
 
@@ -40,12 +40,7 @@ type TransitionStageProps = {
 type Running = {
   plan: ChoreographyPlan;
   activeHandle: GalleryViewHandle;
-  waitingForImages: boolean;
-  waitStartedAt: number;
-  elapsed: number;
   progress: number;
-  speed: number;
-  uniqueWorkIds: string[];
 };
 
 export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
@@ -102,10 +97,11 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
     if (canvasRef.current) canvasRef.current.style.opacity = "0";
   };
 
-  const startLoop = () => {
+  const startLoop = (uniqueWorkIds: string[] = []) => {
     stopLoop();
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let last = performance.now();
+    let waitingForImages = uniqueWorkIds.length > 0;
+    let startedAt = performance.now();
 
     const tick = (now: number) => {
       const run = runningRef.current;
@@ -118,28 +114,22 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
         return;
       }
 
-      const dtMs = Math.max(0, now - last);
-      last = now;
-
       const liveTargets = run.activeHandle.getTargets();
       registerFromPieces(liveTargets);
 
       // On initial entry, give the browser a brief moment for thumbnails to decode
       // so the ribbons sweep in with crisp artwork instead of blank frames.
-      if (run.waitingForImages) {
-        const ready = renderer.readyCount(run.uniqueWorkIds);
-        const needed = Math.ceil(run.uniqueWorkIds.length * IMAGE_READY_RATIO);
-        const waited = now - run.waitStartedAt;
-        if (ready >= needed || waited >= IMAGE_WAIT_CAP_MS || run.uniqueWorkIds.length === 0) {
-          run.waitingForImages = false;
-        } else {
+      if (waitingForImages) {
+        const needed = Math.ceil(uniqueWorkIds.length * IMAGE_READY_RATIO);
+        if (now - startedAt < IMAGE_WAIT_CAP_MS && renderer.readyCount(uniqueWorkIds) < needed) {
           rafRef.current = requestAnimationFrame(tick);
           return;
         }
+        waitingForImages = false;
+        startedAt = now;
       }
 
-      run.elapsed += dtMs * run.speed;
-      const progress = Math.min(1, run.elapsed / run.plan.durationMs);
+      const progress = Math.max(0, now - startedAt) / run.plan.durationMs;
       run.progress = progress;
 
       if (progress >= 1) {
@@ -178,20 +168,9 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
 
       const plan = buildEntryChoreography(targets, vp, works, toView);
       const uniqueWorkIds = Array.from(new Set(targets.map((t) => t.workId)));
-      const now = performance.now();
-
-      runningRef.current = {
-        plan,
-        activeHandle,
-        waitingForImages: true,
-        waitStartedAt: now,
-        elapsed: 0,
-        progress: 0,
-        speed: 1,
-        uniqueWorkIds,
-      };
+      runningRef.current = { plan, activeHandle, progress: 0 };
       if (canvasRef.current) canvasRef.current.style.opacity = "1";
-      startLoop();
+      startLoop(uniqueWorkIds);
     },
 
     startMorph(sources, fromView, toView, activeHandle, vp) {
@@ -207,18 +186,7 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
 
       activeHandle.setTransitionActive(true);
       const plan = buildMorphChoreography(sources, targets, vp, fromView, toView);
-      const now = performance.now();
-
-      runningRef.current = {
-        plan,
-        activeHandle,
-        waitingForImages: false,
-        waitStartedAt: now,
-        elapsed: 0,
-        progress: 0,
-        speed: 1,
-        uniqueWorkIds: [],
-      };
+      runningRef.current = { plan, activeHandle, progress: 0 };
 
       // Paint frame 0 synchronously so there is zero flash between the old view and the canvas.
       if (canvasRef.current) canvasRef.current.style.opacity = "1";
@@ -246,13 +214,9 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
       registerFromPieces(pieces);
     },
 
-    nudgeComplete() {
+    finish() {
       const run = runningRef.current;
-      if (!run) return;
-      run.waitingForImages = false;
-      // Gently accelerate the remaining flight so the user's hand always wins
-      // without jarring jumps.
-      run.speed = Math.max(run.speed, run.plan.mode === "entry" ? 3.8 : 2.6);
+      if (run) finishActive(run.activeHandle);
     },
 
     isActive() {

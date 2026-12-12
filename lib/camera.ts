@@ -71,6 +71,11 @@ export function depthOpacity(depth: number, view: "ring" | "orb", hover: number)
   return lerp(opacity, 1, hover);
 }
 
+/** Start responding on the first frame and settle with zero velocity. */
+export function easeCameraMove(t: number): number {
+  return t + t * t * (1 - t);
+}
+
 export function easeInOutCubic(t: number): number {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }

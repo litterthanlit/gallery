@@ -117,16 +117,26 @@ export function GalleryApp({ view }: GalleryAppProps) {
     }
   }, [activeView, viewport]);
 
-  // A hand always wins: interacting with the canvas during entry/morph smoothly
-  // accelerates settling instead of blocking the user.
+  // Hand the first gesture or navigation key to the live view during capture,
+  // before the gallery handles the same event. View switches still redirect
+  // from the current animation frame.
   useEffect(() => {
     const shell = shellRef.current;
     if (!shell) return;
     const onInteract = (event: Event) => {
       const stage = stageRef.current;
       if (!stage?.isActive()) return;
-      if (event.target instanceof Element && event.target.closest(".canvas-header")) return;
-      stage.nudgeComplete();
+      const target = event.target instanceof Element ? event.target : null;
+      if (event instanceof KeyboardEvent) {
+        if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+        if (target?.closest("dialog, input, textarea, select, [contenteditable]")) return;
+        const navigate = event.key.startsWith("Arrow") || event.key === "Escape" || event.key === "Tab";
+        const activate = (event.key === "Enter" || event.key === " ") && !target?.closest(".canvas-header");
+        if (!navigate && !activate) return;
+      } else if (target?.closest(".canvas-header")) {
+        return;
+      }
+      stage.finish();
     };
     shell.addEventListener("pointerdown", onInteract, { capture: true });
     shell.addEventListener("wheel", onInteract, { capture: true, passive: true });

@@ -13,7 +13,7 @@ import {
 import { GalleryCaption } from "@/components/GalleryCaption";
 import { works } from "@/data/works";
 import { OrbWork } from "@/components/OrbWork";
-import { depthOpacity, easeInOutCubic, lerp } from "@/lib/camera";
+import { clamp, depthOpacity, easeCameraMove, lerp } from "@/lib/camera";
 import { directionFromDelta, type NavDirection } from "@/lib/canvasLayout";
 import { createOrbRenderer, type OrbPiece, type OrbRenderer } from "@/lib/orbRenderer";
 import { multiply, toCss, toMatrix, type TransformStep } from "@/lib/transform3d";
@@ -66,12 +66,11 @@ const IDLE_PITCH = 0.09;
 const IDLE_YAW = 0.45;
 const INTRO_SECONDS = 1.3;
 const INTRO_SPIN = 0.9;
-const FOCUS_DURATION = 720;
-const HOP_DURATION = 560;
-const UNFOCUS_DURATION = 480;
-const SPIN_SENSITIVITY = 0.0052;
+const FOCUS_DURATION = 490;
+const HOP_DURATION = 390;
+const UNFOCUS_DURATION = 340;
 const FOCUS_DRAG_SENSITIVITY = 0.0022;
-const INERTIA_FRICTION = 0.94;
+const INERTIA_FRICTION = 0.91;
 const INERTIA_MIN = 0.02;
 const AUTO_SPIN_SPEED = 0.07;
 const AUTO_SPIN_DELAY = 2600;
@@ -79,8 +78,6 @@ const AUTO_SPIN_RAMP = 1800;
 const SWIPE_MIN_DISTANCE = 56;
 const DRAG_THRESHOLD = 4;
 const HOVER_LIFT = 0.04;
-/** How far a hovered piece rises off the surface, as a share of the radius. */
-const HOVER_RISE = 0.07;
 /** Extra height, as a share of the radius, the incoming piece arcs through on a hop. */
 const HOP_ARC = 0.3;
 /**
@@ -368,6 +365,7 @@ export function OrbGallery({
       const hopping = focusedKeyRef.current !== null;
       const target = rotationToFront(tile.x, tile.y, tile.z);
       focusedKeyRef.current = key;
+      wheelExitRef.current.total = 0;
       if (document.activeElement?.classList.contains("orb-work")) {
         elementsRef.current.get(key)?.focus({ preventScroll: true });
       }
@@ -429,7 +427,7 @@ export function OrbGallery({
       animateTo(
         { pitch: current.pitch + dPitch, yaw: current.yaw + dYaw, dolly: current.dolly },
         null,
-        420,
+        260,
       );
     },
     [animateTo, markInteraction],
@@ -442,23 +440,14 @@ export function OrbGallery({
     const yaw = poseRef.current.yaw - (1 - intro) * INTRO_SPIN;
     const amounts = focusAmountsRef.current;
     const focused = focusedKeyRef.current;
-    // Each piece is dimmed by the most open piece other than itself, so on a
-    // hop neither of the two open pieces dims the other back into bending.
-    let topKey: string | null = null;
-    let top = 0;
-    let runnerUp = 0;
-    for (const [key, value] of amounts) {
-      if (value > top) {
-        runnerUp = top;
-        top = value;
-        topKey = key;
-      } else {
-        runnerUp = Math.max(runnerUp, value);
-      }
-    }
+    // One work closes as another opens. Their combined weight keeps the
+    // background steady even when another hop interrupts the first.
+    let dim = 0;
+    for (const value of amounts.values()) dim += value;
+    dim = Math.min(1, dim);
 
     // Only the overview needs tilt compensation. An open work has its own fit.
-    const fit = lerp(tiltScale(shapeRef.current, pitch), 1, Math.min(1, top + runnerUp));
+    const fit = lerp(tiltScale(shapeRef.current, pitch), 1, dim);
     const spread = (0.55 + 0.45 * intro) * fit;
     const rigSteps: TransformStep[] = [{ op: "translate", x: 0, y: 0, z: dolly }];
     const stageSteps: TransformStep[] = [
@@ -480,7 +469,7 @@ export function OrbGallery({
       return lerp(surface * (1 - FOCUS_DIM * fade), 1, amount) * Math.min(1, intro * 1.25);
     };
     return {
-      pitch, yaw, dolly, intro, spread, amounts, focused, topKey, top, runnerUp,
+      pitch, yaw, dolly, intro, spread, amounts, focused, dim,
       rigSteps, stageSteps, camera, depth, opacityFor,
     };
   }, []);
@@ -497,7 +486,7 @@ export function OrbGallery({
     if (!rig || !stage || list.length === 0 || r === 0) return false;
 
     const {
-      pitch, yaw, dolly, intro, spread, amounts, focused, topKey, top, runnerUp,
+      pitch, yaw, dolly, intro, spread, amounts, focused, dim,
       rigSteps, stageSteps, camera, depth, opacityFor,
     } = readFrame();
     // Keep the highlight while a hovered piece travels into focus.
@@ -511,8 +500,8 @@ export function OrbGallery({
     const approach = (eased: Map<string, number>, key: string, target: number, rate: number) => {
       let value = eased.get(key) ?? 0;
       if (value === target) return value;
-      value += (target - value) * (reducedMotionRef.current ? 1 : Math.min(1, dt * rate));
-      if (Math.abs(target - value) < 0.002) value = target;
+      value += (target - value) * (reducedMotionRef.current ? 1 : 1 - Math.exp(-dt * rate));
+      if (Math.abs(target - value) < 0.01) value = target;
       else settling = true;
       eased.set(key, value);
       return value;
@@ -528,7 +517,7 @@ export function OrbGallery({
       const facing = (depth(tile.normal) / spread + 1) / 2;
       const amount = amounts.get(tile.key) ?? 0;
 
-      const hover = approach(hoverAmountsRef.current, tile.key, tile.key === highlighted ? 1 : 0, 14);
+      const hover = approach(hoverAmountsRef.current, tile.key, tile.key === highlighted ? 1 : 0, 30);
       // Eased so the arc settles rather than drops when focus moves mid-hop.
       const arc = approach(
         arcAmountsRef.current,
@@ -539,7 +528,7 @@ export function OrbGallery({
 
       const resting = tile.tileWidth * (1 + HOVER_LIFT * hover);
       const width = lerp(resting, tile.focusWidth, amount);
-      const shade = tile.key === topKey ? runnerUp : top;
+      const shade = Math.max(0, dim - amount);
       const opacity = opacityFor(tile, hover, shade, amount);
       // Opening, a piece peels off the orb: it flattens and rises clear of
       // its neighbours, which would otherwise poke through it. The pieces
@@ -562,15 +551,13 @@ export function OrbGallery({
         el.style.marginTop = `${-layoutHeight / 2}px`;
       }
 
-      // Lie flat on the surface; a hovered piece rises off it a little. On a
-      // hop the incoming piece arcs higher, passing in front of the outgoing
+      // Enlarge hovered tiles in place so the rim stays under the pointer.
+      // On a hop the incoming piece arcs higher, passing in front of the outgoing
       // one rather than through it. Opening, a piece turns to face straight
       // out from the centre, so it lands face-on once the orb turns it to the
       // front.
       const scale = width / layoutWidth;
-      const rise =
-        focusRise(r) * peel +
-        r * (HOP_ARC * arc * Math.sin(Math.PI * amount) + HOVER_RISE * hover * (1 - peel));
+      const rise = focusRise(r) * peel + r * HOP_ARC * arc * Math.sin(Math.PI * amount);
       const lat = lerp(tile.lat, tile.openLat, peel);
       const local = amount || hover ? localTransform(tile, lat, rise, scale) : tile.rest;
       const transform = local.css;
@@ -578,16 +565,17 @@ export function OrbGallery({
         appliedTransformRef.current.set(tile.key, transform);
         el.style.transform = transform;
       }
-      const opacityValue = opacity.toFixed(3);
+      // WebGL draws the piece bent, under its (empty) button. Open and flat,
+      // the piece shows its own image instead: the sharp layer, or the video.
+      const image = imagesRef.current.get(tile.key);
+      const onCanvas = renderer !== null && image !== undefined && !(amount > 0 && bend < FLAT_BEND);
+      // The empty hit target never needs per-frame opacity writes.
+      const opacityValue = onCanvas ? "1" : opacity.toFixed(3);
       if (appliedOpacityRef.current.get(tile.key) !== opacityValue) {
         appliedOpacityRef.current.set(tile.key, opacityValue);
         el.style.opacity = opacityValue;
       }
 
-      // WebGL draws the piece bent, under its (empty) button. Open and flat,
-      // the piece shows its own image instead: the sharp layer, or the video.
-      const image = imagesRef.current.get(tile.key);
-      const onCanvas = renderer !== null && image !== undefined && !(amount > 0 && bend < FLAT_BEND);
       if (onCanvas !== el.hasAttribute("data-gl")) el.toggleAttribute("data-gl", onCanvas);
       if (onCanvas) {
         pieces.push({
@@ -660,7 +648,7 @@ export function OrbGallery({
     const { width: vw, height: vh } = viewportSizeRef.current;
     if (list.length === 0 || r === 0 || vw < 20) return [];
 
-    const { intro, amounts, focused, topKey, top, runnerUp, camera, opacityFor } = readFrame();
+    const { intro, amounts, focused, dim, camera, opacityFor } = readFrame();
     const out: PieceRect[] = [];
 
     for (let i = 0; i < list.length; i += 1) {
@@ -671,7 +659,7 @@ export function OrbGallery({
 
       const resting = tile.tileWidth * (1 + HOVER_LIFT * hover);
       const width = lerp(resting, tile.focusWidth, amount);
-      const shade = tile.key === topKey ? runnerUp : top;
+      const shade = Math.max(0, dim - amount);
       const opacity = opacityFor(tile, hover, shade, amount);
 
       const peel = 1 - (1 - amount) ** 3;
@@ -683,9 +671,7 @@ export function OrbGallery({
       const layoutWidth = amount > 0 ? tile.focusWidth : tile.tileWidth;
       const layoutHeight = layoutWidth / tile.aspect;
       const scale = width / layoutWidth;
-      const rise =
-        focusRise(r) * peel +
-        r * (HOP_ARC * arc * Math.sin(Math.PI * amount) + HOVER_RISE * hover * (1 - peel));
+      const rise = focusRise(r) * peel + r * HOP_ARC * arc * Math.sin(Math.PI * amount);
       const lat = lerp(tile.lat, tile.openLat, peel);
       const local = amount || hover ? localTransform(tile, lat, rise, scale) : tile.rest;
       const matrix = multiply(camera, local.matrix);
@@ -817,10 +803,12 @@ export function OrbGallery({
       const pose = poseRef.current;
       if (tween) {
         const t = reduced ? 1 : Math.max(0, Math.min(1, (now - tween.start) / tween.duration));
-        const eased = easeInOutCubic(t);
+        const turning = !tween.toKey && tween.fromAmounts.size === 0;
+        const eased = turning ? easeOutCubic(t) : easeCameraMove(t);
         poseRef.current = {
           pitch: lerp(tween.from.pitch, tween.to.pitch, eased),
-          yaw: lerpAngle(tween.from.yaw, tween.to.yaw, eased),
+          // Repeated key presses can queue more than half a turn. Preserve its direction.
+          yaw: (turning ? lerp : lerpAngle)(tween.from.yaw, tween.to.yaw, eased),
           dolly: lerp(tween.from.dolly, tween.to.dolly, eased),
         };
         const amounts = focusAmountsRef.current;
@@ -896,6 +884,7 @@ export function OrbGallery({
     if (event.defaultPrevented || isTypingTarget(event.target) || document.querySelector("dialog[open]")) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
 
+    if (event.key === "Enter" || event.key === " ") suppressClickRef.current = false;
     if (event.key === "Escape") {
       unfocus();
       return;
@@ -954,6 +943,7 @@ export function OrbGallery({
       event.preventDefault();
       setHintVisible(false);
       markInteraction();
+      velocityRef.current = { yaw: 0, pitch: 0 };
       const absX = Math.abs(event.deltaX);
       const absY = Math.abs(event.deltaY);
 
@@ -970,7 +960,7 @@ export function OrbGallery({
         const exit = wheelExitRef.current;
         if (now - exit.at > 220) exit.total = 0;
         exit.at = now;
-        exit.total += event.deltaY * (event.ctrlKey ? 3 : 1);
+        exit.total = Math.max(0, exit.total + event.deltaY * (event.ctrlKey ? 3 : 1));
         if (exit.total > WHEEL_EXIT) {
           exit.total = 0;
           unfocus();
@@ -978,6 +968,8 @@ export function OrbGallery({
         return;
       }
 
+      // Let the tail of a trackpad scroll finish closing the current work.
+      if (tweenRef.current?.toKey === null && tweenRef.current.fromAmounts.size && absY >= absX) return;
       stopTween();
       if (absX > absY) {
         setPose({ ...poseRef.current, yaw: poseRef.current.yaw - event.deltaX * 0.004 });
@@ -1023,7 +1015,7 @@ export function OrbGallery({
       startY: event.clientY,
       lastX: event.clientX,
       lastY: event.clientY,
-      lastT: performance.now(),
+      lastT: event.timeStamp,
       moved: false,
       base: { ...poseRef.current },
     };
@@ -1057,7 +1049,7 @@ export function OrbGallery({
 
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-    const now = performance.now();
+    const now = event.timeStamp;
     const totalX = event.clientX - drag.startX;
     const totalY = event.clientY - drag.startY;
 
@@ -1086,11 +1078,14 @@ export function OrbGallery({
       const dy = event.clientY - drag.lastY;
       const seconds = Math.max(0.008, (now - drag.lastT) / 1000);
       const current = poseRef.current;
-      const yawDelta = dx * SPIN_SENSITIVITY;
-      const pitchDelta = -dy * SPIN_SENSITIVITY;
+      // Follow the finger in screen pixels, including on a zoomed-in globe.
+      const radius = shapeRef.current.rx;
+      const sensitivity = 1.25 / Math.max(1, radius * perspectiveScale(radius + current.dolly));
+      const yawDelta = dx * sensitivity;
+      const pitchDelta = -dy * sensitivity;
       const velocity = velocityRef.current;
-      velocity.yaw = lerp(velocity.yaw, yawDelta / seconds, 0.6);
-      velocity.pitch = lerp(velocity.pitch, pitchDelta / seconds, 0.6);
+      velocity.yaw = clamp(lerp(velocity.yaw, yawDelta / seconds, 0.6), -3.5, 3.5);
+      velocity.pitch = clamp(lerp(velocity.pitch, pitchDelta / seconds, 0.6), -1.6, 1.6);
       setPose({
         pitch: current.pitch + pitchDelta,
         yaw: current.yaw + yawDelta,
@@ -1136,7 +1131,7 @@ export function OrbGallery({
     }
 
     // A pause before release means the fling has already stopped.
-    if (event.type === "pointercancel" || performance.now() - drag.lastT > 90) {
+    if (event.type === "pointercancel" || reducedMotionRef.current || event.timeStamp - drag.lastT > 90) {
       velocityRef.current = { pitch: 0, yaw: 0 };
     }
   };

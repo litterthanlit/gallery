@@ -1,3 +1,5 @@
+import { CURVE_GRID as GRID, renderScale } from "@/lib/renderScale";
+
 /**
  * Hardware-accelerated transition & choreography renderer (WebGL 2 primary,
  * Canvas 2D fallback). Matches `orbRenderer.ts`'s exact perspective & bending
@@ -5,7 +7,6 @@
  * adding soft gallery drop shadows and mipmap depth-of-field for distant pieces.
  */
 
-const GRID = 16;
 // The first two triangles span the entire grid. The rest subdivide it for bent cards.
 const QUAD_INDICES = 6;
 const GRID_OFFSET = QUAD_INDICES * Uint16Array.BYTES_PER_ELEMENT;
@@ -151,7 +152,6 @@ type Gpu = {
   cardUniforms: Record<string, WebGLUniformLocation | null>;
   vertexBuffer: WebGLBuffer;
   indexBuffer: WebGLBuffer;
-  anisotropy: { pname: number; level: number } | null;
   textures: Map<string, WebGLTexture>;
   uploadedSrc: Map<string, string>;
 };
@@ -160,7 +160,7 @@ export function createStageRenderer(canvas: HTMLCanvasElement): StageRenderer {
   const images = new Map<string, HTMLImageElement>();
   const gl = canvas.getContext("webgl2", {
     alpha: true,
-    antialias: true,
+    antialias: false,
     depth: false,
     premultipliedAlpha: true,
   });
@@ -222,7 +222,7 @@ function createWebGLRenderer(
       images.clear();
       if (!gpu) return;
       // The stage is hidden for most of a visit. Release the full-screen
-      // multisampled drawing buffer, retaining the reusable program and textures.
+      // drawing buffer, retaining the reusable program and textures.
       canvas.width = canvas.height = 1;
     },
     dispose() {
@@ -299,14 +299,6 @@ function setUpWebGL(gl: WebGL2RenderingContext): Gpu | null {
     ].map((name) => [name, gl.getUniformLocation(cardProgram, name)]),
   );
 
-  const anisotropic = gl.getExtension("EXT_texture_filter_anisotropic");
-  const anisotropy = anisotropic
-    ? {
-        pname: anisotropic.TEXTURE_MAX_ANISOTROPY_EXT,
-        level: Math.min(8, gl.getParameter(anisotropic.MAX_TEXTURE_MAX_ANISOTROPY_EXT) as number),
-      }
-    : null;
-
   return {
     gl,
     cardProgram,
@@ -315,7 +307,6 @@ function setUpWebGL(gl: WebGL2RenderingContext): Gpu | null {
     cardUniforms,
     vertexBuffer,
     indexBuffer,
-    anisotropy,
     textures: new Map(),
     uploadedSrc: new Map(),
   };
@@ -374,9 +365,6 @@ function textureFor(
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  if (gpu.anisotropy) {
-    gl.texParameterf(gl.TEXTURE_2D, gpu.anisotropy.pname, gpu.anisotropy.level);
-  }
   gpu.textures.set(workId, texture);
   gpu.uploadedSrc.set(workId, src);
   return texture;
@@ -389,7 +377,7 @@ function drawWebGL(
   images: Map<string, HTMLImageElement>,
 ): boolean {
   const { gl, cardUniforms } = gpu;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const dpr = renderScale(scene.width, scene.height);
   const width = Math.max(1, Math.round(scene.width * dpr));
   const height = Math.max(1, Math.round(scene.height * dpr));
   if (canvas.width !== width || canvas.height !== height) {
@@ -479,7 +467,7 @@ function createCanvas2DRenderer(
     },
     draw(scene) {
       if (!ctx) return false;
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = renderScale(scene.width, scene.height);
       const width = Math.max(1, Math.round(scene.width * dpr));
       const height = Math.max(1, Math.round(scene.height * dpr));
       if (canvas.width !== width || canvas.height !== height) {

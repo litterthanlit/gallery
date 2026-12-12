@@ -344,9 +344,9 @@ button:focus-visible,
   perspective-origin: 50% 45%;
 }
 
-.canvas-viewport.is-transition-hidden {
+/* Let the first drag or wheel interrupt the transition at the viewport. */
+.canvas-viewport.is-transition-hidden > * {
   visibility: hidden;
-  pointer-events: none;
 }
 
 .canvas-viewport.is-panning {
@@ -488,6 +488,11 @@ button:focus-visible,
   pointer-events: none;
 }
 
+/* The GPU paints these tiles. The buttons only supply hit targets. */
+.canvas-work.orb-work[data-gl] {
+  will-change: auto;
+}
+
 .canvas-work.orb-work[data-gl] > .canvas-work-plane,
 .canvas-work.orb-work[data-gl] > .canvas-work-image,
 .canvas-work.orb-work[data-gl] > .canvas-work-image-detail {
@@ -554,6 +559,7 @@ button:focus-visible,
 }
 
 .canvas-work.ring-work .canvas-work-image {
+  transform: none;
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -642,6 +648,10 @@ button:focus-visible,
   -webkit-user-drag: none;
   opacity: 0;
   transition: opacity 0.35s ease;
+}
+
+.canvas-work:is(.orb-work, .ring-work) img.canvas-work-image-detail {
+  transition-duration: 0.15s;
 }
 
 .canvas-work-image-detail.is-loaded {
@@ -766,7 +776,7 @@ button:focus-visible,
   gap: 10px;
   font-size: 15px;
   font-weight: 500;
-  animation-duration: 0.18s;
+  animation-duration: 0.09s;
 }
 
 .orb-title {

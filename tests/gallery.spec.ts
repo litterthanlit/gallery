@@ -74,6 +74,17 @@ test("Orb fills the overview and keeps the open work centered across sizes", asy
 
 for (const view of ["ring", "orb"]) {
   test(`${view} gradually fades works as they rotate away from the front`, async ({ page }) => {
+    if (view === "orb") {
+      // The DOM fallback exposes the opacity that WebGL normally draws on the canvas.
+      await page.addInitScript(() => {
+        const canvas = HTMLCanvasElement.prototype;
+        canvas.getContext = new Proxy(canvas.getContext, {
+          apply(getContext, element, args) {
+            return args[0] === "webgl2" ? null : Reflect.apply(getContext, element, args);
+          },
+        });
+      });
+    }
     await page.goto(`/art?view=${view}`);
     const gallery = page.getByRole("application");
     const works = gallery.getByRole("button");
@@ -110,6 +121,34 @@ for (const view of ["ring", "orb"]) {
     await expect(front).toHaveAttribute("aria-pressed", "false");
     await expect(selection(page)).toHaveCSS("opacity", "1");
   });
+
+  test(`${view} artwork stays clickable at the edge as it grows on hover`, async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`/art?view=${view}`);
+    const name = view === "ring" ? "In the Fire, 2024" : "Buzz, 2025";
+    const piece = page.getByRole("button", { name }).and(page.locator(':not([tabindex="-1"])'));
+    await expect(piece).toBeInViewport();
+    const edge = await piece.evaluate((el, view) => {
+      const { left, top, width, height } = el.getBoundingClientRect();
+      // Walk from the center to the actual edge of the tilted button.
+      const dx = view === "ring" ? 0 : -1;
+      let x = left + width / 2;
+      let y = top + height / 2;
+      while (el.contains(document.elementFromPoint(x + dx, y + 1))) {
+        x += dx;
+        y++;
+      }
+      return { x: x - 2 * dx, y: y - 2, width };
+    }, view);
+    await page.mouse.move(edge.x, edge.y);
+    // A hover loop alternates between enlargement and hit testing.
+    const enlargedUnderPointer = () => piece.evaluate((el, { x, y, width }) => {
+      return el.getBoundingClientRect().width > width && el.contains(document.elementFromPoint(x, y));
+    }, edge);
+    await expect.poll(enlargedUnderPointer).toBe(true);
+    await page.mouse.click(edge.x, edge.y);
+    await expect(selection(page)).toHaveAccessibleName(name);
+  });
 }
 
 test("motion pieces stay paused with reduced motion", async ({ page }) => {
@@ -136,6 +175,29 @@ test("Ring turns queue up even when Enter interrupts the animation", async ({ pa
   }
   await expect(selection(page)).toHaveAccessibleName("Untitled I, 2024");
   await expect(page).toHaveURL("/art?work=untitled-i");
+});
+
+test("a drag started while switching to Field survives the transition", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/art");
+  await expect(page.getByRole("application").getByRole("button").first()).toBeVisible();
+  // Hold the transition in place until the real mouse press has landed.
+  await page.clock.pauseAt(new Date(Date.now() + 60_000));
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.getByRole("button", { name: "Field", exact: true }).click();
+  const field = page.locator(".field-viewport");
+  await expect(field).toHaveClass(/is-transition-hidden/);
+  await page.mouse.move(500, 360);
+  await page.mouse.down();
+  await page.clock.resume();
+  await expect(field).not.toHaveClass(/is-transition-hidden/);
+
+  const wall = field.locator(".field-world");
+  const position = () => wall.evaluate((el) => el.getBoundingClientRect().x);
+  const start = await position();
+  await page.mouse.move(620, 360);
+  await expect.poll(position).toBeCloseTo(start + 120);
+  await page.mouse.up();
 });
 
 test("switching views mid-transition keeps the work open and interactive", async ({ page }) => {

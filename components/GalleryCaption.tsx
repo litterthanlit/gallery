@@ -74,7 +74,7 @@ export function GalleryCaption({
           {focused.note && <p className="canvas-caption-note">{focused.note}</p>}
         </>
       ) : hovered ? (
-        <p key={hovered.id} className="canvas-hint orb-hover-label" aria-hidden="true">
+        <p className="canvas-hint orb-hover-label" aria-hidden="true">
           {hovered.title}
           <span className="canvas-work-name-year">{hovered.year}</span>
         </p>

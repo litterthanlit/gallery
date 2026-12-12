@@ -1,11 +1,11 @@
+import { CURVE_GRID as GRID, renderScale } from "@/lib/renderScale";
+
 /**
  * Draws the orb's pieces as smoothly bent surfaces with WebGL 2, matching
  * the CSS 3D scene they sit behind: same camera (`perspective` from the
  * viewport centre), same pixels, same transforms (see `transform3d.ts`).
  */
 
-/** Grid cells across each piece; plenty for the curve to read as smooth. */
-const GRID = 16;
 /** View depth mapped onto the depth buffer, in CSS pixels either side of the screen. */
 const DEPTH_RANGE = 4000;
 const PLACEHOLDER = [235 / 255, 230 / 255, 223 / 255] as const;
@@ -72,7 +72,7 @@ void main() {
 }`;
 
 const FRAGMENT = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_image;
 uniform bool u_loaded;
@@ -82,7 +82,9 @@ out vec4 color;
 
 void main() {
   vec4 texel = u_loaded ? texture(u_image, v_uv) : vec4(u_placeholder, 1.0);
-  color = texel * u_opacity;
+  // Soften the outermost pixel of each print without multisampling the canvas.
+  vec2 edge = min(v_uv, 1.0 - v_uv) / max(fwidth(v_uv), vec2(0.00001));
+  color = texel * (u_opacity * smoothstep(0.0, 1.0, min(edge.x, edge.y)));
 }`;
 
 type Gpu = {
@@ -93,14 +95,12 @@ type Gpu = {
   indices: WebGLBuffer;
   indexCount: number;
   uniforms: Record<string, WebGLUniformLocation | null>;
-  /** Anisotropic filtering keeps pieces at steep angles near the rim crisp. */
-  anisotropy: { pname: number; level: number } | null;
   textures: Map<string, WebGLTexture>;
 };
 
 /** Returns null where WebGL 2 isn't available; the gallery then shows flat images. */
 export function createOrbRenderer(canvas: HTMLCanvasElement): OrbRenderer | null {
-  const gl = canvas.getContext("webgl2", { alpha: true, antialias: true, premultipliedAlpha: true });
+  const gl = canvas.getContext("webgl2", { alpha: true, antialias: false, premultipliedAlpha: true });
   if (!gl) return null;
 
   let gpu: Gpu | null = setUp(gl);
@@ -175,17 +175,9 @@ function setUp(gl: WebGL2RenderingContext): Gpu | null {
       (name) => [name, gl.getUniformLocation(program, name)],
     ),
   );
-  const anisotropic = gl.getExtension("EXT_texture_filter_anisotropic");
-  const anisotropy = anisotropic
-    ? {
-        pname: anisotropic.TEXTURE_MAX_ANISOTROPY_EXT,
-        level: Math.min(8, gl.getParameter(anisotropic.MAX_TEXTURE_MAX_ANISOTROPY_EXT) as number),
-      }
-    : null;
-
   return {
     gl, program, vao, vertices: vertexBuffer, indices: indexBuffer,
-    indexCount: indices.length, uniforms, anisotropy, textures: new Map(),
+    indexCount: indices.length, uniforms, textures: new Map(),
   };
 }
 
@@ -238,14 +230,13 @@ function textureFor(gpu: Gpu, image: HTMLImageElement): WebGLTexture | null {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  if (gpu.anisotropy) gl.texParameterf(gl.TEXTURE_2D, gpu.anisotropy.pname, gpu.anisotropy.level);
   gpu.textures.set(source, texture);
   return texture;
 }
 
 function drawScene(gpu: Gpu, canvas: HTMLCanvasElement, scene: OrbScene): void {
   const { gl, uniforms } = gpu;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const dpr = renderScale(scene.width, scene.height);
   const width = Math.round(scene.width * dpr);
   const height = Math.round(scene.height * dpr);
   if (canvas.width !== width || canvas.height !== height) {
