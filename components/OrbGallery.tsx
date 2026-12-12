@@ -36,6 +36,7 @@ import {
   rotationToFront,
   smoothstep,
   SPIN_PITCH_LIMIT,
+  tiltScale,
   type OrbTile,
 } from "@/lib/orbLayout";
 import type { GalleryViewHandle, PieceRect, Viewport } from "@/lib/transitionTypes";
@@ -62,7 +63,7 @@ type Drag = {
   base: OrbPose;
 };
 
-const IDLE_PITCH = 0.18;
+const IDLE_PITCH = 0.09;
 const IDLE_YAW = 0.45;
 const INTRO_SECONDS = 1.3;
 const INTRO_SPIN = 0.9;
@@ -193,7 +194,7 @@ export function OrbGallery({
 
   // Animation state lives in refs; the frame loop reads and paints it.
   const tilesRef = useRef<typeof tiles>([]);
-  const radiusRef = useRef(0);
+  const shapeRef = useRef({ rx: 0, ry: 0 });
   const viewportSizeRef = useRef<Viewport>({ width: 0, height: 0 });
   const poseRef = useRef<OrbPose>({ pitch: IDLE_PITCH, yaw: IDLE_YAW, dolly: 0 });
   const dollyTargetRef = useRef(0);
@@ -235,8 +236,8 @@ export function OrbGallery({
     tilesRef.current = tiles;
     // Dolly is measured in CSS pixels. Preserve the same zoom and focus size
     // when the orb resizes, including changes in the middle of a gesture.
-    if (radius > 0 && radiusRef.current > 0 && radius !== radiusRef.current) {
-      const ratio = radius / radiusRef.current;
+    if (radius > 0 && shapeRef.current.rx > 0 && radius !== shapeRef.current.rx) {
+      const ratio = radius / shapeRef.current.rx;
       poseRef.current.dolly *= ratio;
       dollyTargetRef.current *= ratio;
       const tween = tweenRef.current;
@@ -247,7 +248,18 @@ export function OrbGallery({
       if (dragRef.current) dragRef.current.base.dolly *= ratio;
       if (pinchRef.current) pinchRef.current.dolly *= ratio;
     }
-    radiusRef.current = radius;
+    // A taller or flatter orb changes each work's latitude, even at the
+    // same width. Retarget an opening work as well as a settled one.
+    if (shape && shape !== shapeRef.current && focusedKeyRef.current) {
+      const tile = tiles.find((item) => item.key === focusedKeyRef.current);
+      if (tile) {
+        const pitch = -tile.openLat;
+        if (tweenRef.current) tweenRef.current.to.pitch = pitch;
+        else poseRef.current.pitch = pitch;
+        if (dragRef.current) dragRef.current.base.pitch = pitch;
+      }
+    }
+    if (shape) shapeRef.current = shape;
     if (viewport) viewportSizeRef.current = viewport;
     if (!initialFocusHandledRef.current && tiles.length > 0 && radius > 0) {
       initialFocusHandledRef.current = true;
@@ -276,7 +288,7 @@ export function OrbGallery({
       }
     }
     requestPaintRef.current();
-  }, [radius, requestedWork, skipBuiltInIntro, tiles, viewport]);
+  }, [radius, requestedWork, shape, skipBuiltInIntro, tiles, viewport]);
 
   // Follow the URL: open the requested work (its copy nearest the front), or
   // return to the overview when it's cleared (e.g. the Back button).
@@ -312,7 +324,7 @@ export function OrbGallery({
     const clamped = {
       pitch: clampPitch(next.pitch, limit),
       yaw: next.yaw,
-      dolly: clampDolly(next.dolly, radiusRef.current),
+      dolly: clampDolly(next.dolly, shapeRef.current.rx),
     };
     poseRef.current = clamped;
     requestPaintRef.current();
@@ -338,7 +350,7 @@ export function OrbGallery({
         to: {
           pitch: clampPitch(to.pitch, toKey ? PITCH_LIMIT : SPIN_PITCH_LIMIT),
           yaw: to.yaw,
-          dolly: clampDolly(to.dolly, radiusRef.current),
+          dolly: clampDolly(to.dolly, shapeRef.current.rx),
         },
         fromAmounts: new Map(focusAmountsRef.current),
         toKey,
@@ -365,7 +377,7 @@ export function OrbGallery({
       onFocusChangeRef.current(tile.id);
       markInteraction();
       animateTo(
-        { ...target, dolly: focusDolly(radiusRef.current) },
+        { ...target, dolly: focusDolly(shapeRef.current.rx) },
         key,
         hopping ? HOP_DURATION : FOCUS_DURATION,
       );
@@ -424,24 +436,13 @@ export function OrbGallery({
     [animateTo, markInteraction],
   );
 
-  /**
-   * Write every tile's transform straight to the DOM and draw the bent pieces.
-   * Returns true while hover or hop easing is pending.
-   */
-  const paint = useCallback((dt: number): boolean => {
-    const rig = rigRef.current;
-    const stage = stageRef.current;
-    const list = tilesRef.current;
-    const r = radiusRef.current;
-    if (!rig || !stage || list.length === 0 || r === 0) return false;
-
+  // The WebGL surface, hit targets and view-switch animation share one camera.
+  const readFrame = useCallback(() => {
     const { pitch, dolly } = poseRef.current;
     const intro = easeOutCubic(introRef.current);
     const yaw = poseRef.current.yaw - (1 - intro) * INTRO_SPIN;
-    const spread = 0.55 + 0.45 * intro;
     const amounts = focusAmountsRef.current;
     const focused = focusedKeyRef.current;
-    const hovered = focused === null ? hoveredKeyRef.current : null;
     // Each piece is dimmed by the most open piece other than itself, so on a
     // hop neither of the two open pieces dims the other back into bending.
     let topKey: string | null = null;
@@ -457,15 +458,36 @@ export function OrbGallery({
       }
     }
 
+    // Only the overview needs tilt compensation. An open work has its own fit.
+    const fit = lerp(tiltScale(shapeRef.current, pitch), 1, Math.min(1, top + runnerUp));
+    const spread = (0.55 + 0.45 * intro) * fit;
     const rigSteps: TransformStep[] = [{ op: "translate", x: 0, y: 0, z: dolly }];
     const stageSteps: TransformStep[] = [
       { op: "rotateX", angle: pitch },
       { op: "rotateY", angle: yaw },
       { op: "scale", s: spread },
     ];
+    const camera = toMatrix([...rigSteps, ...stageSteps]);
+    return { pitch, yaw, dolly, intro, spread, amounts, focused, topKey, top, runnerUp, rigSteps, stageSteps, camera };
+  }, []);
+
+  /**
+   * Write every tile's transform straight to the DOM and draw the bent pieces.
+   * Returns true while hover or hop easing is pending.
+   */
+  const paint = useCallback((dt: number): boolean => {
+    const rig = rigRef.current;
+    const stage = stageRef.current;
+    const list = tilesRef.current;
+    const r = shapeRef.current.rx;
+    if (!rig || !stage || list.length === 0 || r === 0) return false;
+
+    const {
+      pitch, yaw, dolly, intro, spread, amounts, focused, topKey, top, runnerUp, rigSteps, stageSteps, camera,
+    } = readFrame();
+    const hovered = focused === null ? hoveredKeyRef.current : null;
     rig.style.transform = toCss(rigSteps);
     stage.style.transform = toCss(stageSteps);
-    const camera = toMatrix([...rigSteps, ...stageSteps]);
     const renderer = rendererRef.current?.ready ? rendererRef.current : null;
     const pieces: OrbPiece[] = [];
 
@@ -617,40 +639,15 @@ export function OrbGallery({
     }
 
     return settling;
-  }, []);
+  }, [readFrame]);
 
   const computePieceRects = useCallback((): PieceRect[] => {
     const list = tilesRef.current;
-    const r = radiusRef.current;
+    const r = shapeRef.current.rx;
     const { width: vw, height: vh } = viewportSizeRef.current;
     if (list.length === 0 || r === 0 || vw < 20) return [];
 
-    const { pitch, dolly } = poseRef.current;
-    const intro = easeOutCubic(introRef.current);
-    const yaw = poseRef.current.yaw - (1 - intro) * INTRO_SPIN;
-    const spread = 0.55 + 0.45 * intro;
-    const amounts = focusAmountsRef.current;
-    const focused = focusedKeyRef.current;
-    let topKey: string | null = null;
-    let top = 0;
-    let runnerUp = 0;
-    for (const [key, value] of amounts) {
-      if (value > top) {
-        runnerUp = top;
-        top = value;
-        topKey = key;
-      } else {
-        runnerUp = Math.max(runnerUp, value);
-      }
-    }
-
-    const rigSteps: TransformStep[] = [{ op: "translate", x: 0, y: 0, z: dolly }];
-    const stageSteps: TransformStep[] = [
-      { op: "rotateX", angle: pitch },
-      { op: "rotateY", angle: yaw },
-      { op: "scale", s: spread },
-    ];
-    const camera = toMatrix([...rigSteps, ...stageSteps]);
+    const { pitch, yaw, intro, amounts, focused, topKey, top, runnerUp, camera } = readFrame();
     const out: PieceRect[] = [];
 
     for (let i = 0; i < list.length; i += 1) {
@@ -710,7 +707,7 @@ export function OrbGallery({
       });
     }
     return out;
-  }, []);
+  }, [readFrame]);
 
   useImperativeHandle(
     handleRef,
@@ -978,7 +975,7 @@ export function OrbGallery({
         return;
       }
       const zoom = event.deltaY * (event.ctrlKey ? 2.4 : 0.6);
-      dollyTargetRef.current = clampDolly(dollyTargetRef.current - zoom, radiusRef.current);
+      dollyTargetRef.current = clampDolly(dollyTargetRef.current - zoom, shapeRef.current.rx);
       requestPaintRef.current();
     };
 
@@ -1043,7 +1040,7 @@ export function OrbGallery({
         return;
       }
       stopTween();
-      const dolly = clampDolly(pinch.dolly + delta * 0.8, radiusRef.current);
+      const dolly = clampDolly(pinch.dolly + delta * 0.8, shapeRef.current.rx);
       dollyTargetRef.current = dolly;
       setPose({ ...poseRef.current, dolly });
       return;

@@ -35,6 +35,43 @@ test("a deep-linked Field work stays in frame on resize", async ({ page }) => {
   await expect(selection(page)).toHaveCount(0);
 });
 
+test("Orb fills the overview and keeps the open work centered across sizes", async ({ page }) => {
+  const desktop = { width: 1440, height: 900 };
+  const phone = { width: 390, height: 844 };
+  await page.setViewportSize(desktop);
+  await page.goto("/art?view=orb");
+  const orb = page.getByRole("application", { name: "Art orb" });
+  const orbSize = () => orb.getByRole("button").evaluateAll((buttons) => {
+    const bounds = buttons.map((button) => button.getBoundingClientRect());
+    return {
+      width: Math.max(...bounds.map((b) => b.right)) - Math.min(...bounds.map((b) => b.left)),
+      height: Math.max(...bounds.map((b) => b.bottom)) - Math.min(...bounds.map((b) => b.top)),
+    };
+  });
+  await expect.poll(async () => (await orbSize()).width).toBeGreaterThanOrEqual(desktop.width * 0.7);
+  await page.setViewportSize(phone);
+  await expect(async () => {
+    const { width, height } = await orbSize();
+    expect(width).toBeLessThan(phone.width);
+    expect(width).toBeGreaterThanOrEqual(phone.width * 0.92);
+    expect(height).toBeGreaterThan(phone.height / 2);
+  }).toPass({ timeout: 5000 });
+
+  await orb.press("Enter");
+  const work = selection(page);
+  const workWidth = () => work.evaluate((button) => button.getBoundingClientRect().width);
+  const centerOffset = () => work.evaluate((button) => {
+    const { x, y, width, height } = button.getBoundingClientRect();
+    return Math.hypot(x + width / 2 - innerWidth / 2, y + height / 2 - innerHeight / 2);
+  });
+  await expect.poll(centerOffset).toBeLessThan(2);
+  const phoneWidth = await workWidth();
+  await page.setViewportSize(desktop);
+  await expect.poll(workWidth).toBeGreaterThan(phoneWidth);
+  await expect.poll(centerOffset).toBeLessThan(2);
+  await expect(work).toBeInViewport({ ratio: 0.99 });
+});
+
 test("motion pieces stay paused with reduced motion", async ({ page }) => {
   await page.goto("/art?view=orb&work=litopia");
   await expect(selection(page)).toHaveAccessibleName("Litopia, 2024");

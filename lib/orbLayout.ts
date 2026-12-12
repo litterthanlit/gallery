@@ -1,7 +1,7 @@
 import type { Work } from "@/data/works";
 import type { NavDirection } from "@/lib/canvasLayout";
 
-/** The orb: a sphere squashed top to bottom, so wider than it is tall. */
+/** The orb follows the available space, from wide on desktop to tall on phones. */
 export type OrbShape = {
   /** Horizontal (equatorial) radius. */
   rx: number;
@@ -38,23 +38,41 @@ export type OrbTile = Work & {
 export const ORB_PERSPECTIVE = 1500;
 export const PITCH_LIMIT = 1.4;
 /**
- * Free spinning keeps the orb near side-on, where it reads as squashed; seen
- * from a pole it's a full circle. Opening a piece near a pole may tilt
- * further, up to PITCH_LIMIT, to face it.
+ * Free spinning keeps the orb near side-on. Opening a piece near a pole
+ * may tilt further, up to PITCH_LIMIT, to face it.
  */
 export const SPIN_PITCH_LIMIT = 0.6;
 export const FACING_POINTER_MIN = 0.5;
 
-/** Height over width: below 1, the orb is shorter than it is wide. */
-const ORB_SQUASH = 0.68;
 /** Aim for roughly this many tiles; rounded up to whole catalog passes. */
 const TILE_TARGET = 48;
 /** Share of the average tile spacing each tile's longest side takes. */
 const TILE_FILL = 0.76;
 
 export function orbShape(viewportWidth: number, viewportHeight: number): OrbShape {
-  const rx = Math.min(520, Math.max(140, Math.min(viewportWidth * 0.43, viewportHeight * 0.42)));
-  return { rx, ry: rx * ORB_SQUASH };
+  // Fit the projected silhouette between the controls. Limit the aspect ratio
+  // so the globe retains its curvature in ultrawide and tall windows.
+  const gutter = viewportHeight <= 600 ? 68 : 78 + Math.min(48, viewportHeight * 0.0375);
+  const halfHeight = Math.max(viewportHeight * 0.25, viewportHeight / 2 - gutter);
+  const halfWidth = Math.min(viewportWidth * 0.47, halfHeight / 0.62);
+  // Perspective magnifies the rim. Invert that projection, leaving room
+  // in front of the camera for zoom and the arc between open pieces.
+  const maxRadius = ORB_PERSPECTIVE * 0.45;
+  const rx = Math.min(maxRadius, halfWidth / Math.hypot(1, halfWidth / ORB_PERSPECTIVE));
+  const ry = Math.min(maxRadius, rx * 1.3, halfHeight * Math.sqrt(1 - (rx / ORB_PERSPECTIVE) ** 2));
+  return { rx, ry };
+}
+
+/** A wide orb gets taller when tilted. Keep the nearer rim clear of the controls. */
+export function tiltScale({ rx, ry }: OrbShape, pitch: number): number {
+  if (ry >= rx) return 1;
+  const height = ry / Math.sqrt(1 - (rx / ORB_PERSPECTIVE) ** 2);
+  // The bounding line in view space is |y| + slope * z = height.
+  // Rotate it into the orb's frame to find the tilted ellipse's extent.
+  const slope = height / ORB_PERSPECTIVE;
+  const sin = Math.abs(Math.sin(pitch));
+  const cos = Math.cos(pitch);
+  return height / Math.hypot(ry * (cos - slope * sin), rx * (sin + slope * cos));
 }
 
 export function focusDolly(radius: number): number {
@@ -162,17 +180,21 @@ export function placeOnOrb(
   const table = areaTable(shape);
   const totalArea = table[table.length - 1]!.area;
   const golden = Math.PI * (3 - Math.sqrt(5));
-  const points = Array.from({ length: count }, (_, index) => {
-    // Offset by half a slot keeps tiles off the exact poles.
-    const beta = latitudeAtArea(table, totalArea * (1 - (index + 0.5) / count));
-    const ring = rx * Math.cos(beta);
+  // Assign the catalog on a unit sphere so a change of aspect ratio never
+  // shuffles the works. Only their surface positions adapt to the viewport.
+  const slots = Array.from({ length: count }, (_, index) => {
+    const fraction = (index + 0.5) / count;
+    const y = 2 * fraction - 1;
+    const ring = Math.sqrt(1 - y * y);
     const theta = golden * index;
+    return { x: Math.cos(theta) * ring, y, z: Math.sin(theta) * ring, fraction, theta };
+  });
+  const assigned = assignWorks(slots, catalog);
+  const points = slots.map(({ fraction, theta }) => {
+    const beta = latitudeAtArea(table, totalArea * (1 - fraction));
+    const ring = rx * Math.cos(beta);
     return { x: Math.cos(theta) * ring, y: -ry * Math.sin(beta), z: Math.sin(theta) * ring, beta };
   });
-  const assigned = assignWorks(
-    points.map((point) => ({ x: point.x / rx, y: point.y / rx, z: point.z / rx })),
-    catalog,
-  );
 
   const spacing = Math.sqrt(totalArea / count);
   const box = spacing * TILE_FILL;
