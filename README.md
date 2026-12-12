@@ -38,9 +38,8 @@ The ridge's shape (relief height, the slow swell) lives in [`lib/ringLayout.ts`]
 
 ### Orb
 
-- The sphere is tiled with repeats of the catalog so it always reads as a full globe, and drifts slowly when left alone
-- The orb spreads wide on desktop and stands taller on portrait screens
-- Pieces lie on the surface, bent to its curve and spaced apart; the far side shows faintly through the gaps
+- The globe fits between the controls on desktop and fills most of the width on phones. It stays round as you tilt it and drifts slowly when left alone.
+- Pieces follow the curve in staggered rows that narrow toward the poles. Works fade as they turn away, and only the near side responds to clicks.
 - **Drag** to spin — fling it for inertia, grab it to catch it
 - **Scroll / pinch** to move closer or farther; horizontal trackpad scroll spins
 - **Hover** a piece for its title, **click** to peel it off the sphere and bring it forward, flat and at full size

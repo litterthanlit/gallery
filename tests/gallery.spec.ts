@@ -35,7 +35,7 @@ test("a deep-linked Field work stays in frame on resize", async ({ page }) => {
   await expect(selection(page)).toHaveCount(0);
 });
 
-test("Orb fills the overview and keeps the open work centered across sizes", async ({ page }) => {
+test("Orb stays round through tilts and keeps the open work centered across sizes", async ({ page }) => {
   const desktop = { width: 1440, height: 900 };
   const phone = { width: 390, height: 844 };
   await page.setViewportSize(desktop);
@@ -48,14 +48,24 @@ test("Orb fills the overview and keeps the open work centered across sizes", asy
       height: Math.max(...bounds.map((b) => b.bottom)) - Math.min(...bounds.map((b) => b.top)),
     };
   });
-  await expect.poll(async () => (await orbSize()).width).toBeGreaterThanOrEqual(desktop.width * 0.7);
-  await page.setViewportSize(phone);
-  await expect(async () => {
+  // The flat hit targets can extend a little past the curved artwork at the rim.
+  const expectSphere = (diameter: number) => expect(async () => {
     const { width, height } = await orbSize();
-    expect(width).toBeLessThan(phone.width);
-    expect(width).toBeGreaterThanOrEqual(phone.width * 0.92);
-    expect(height).toBeGreaterThan(phone.height / 2);
+    expect(Math.abs(width - height)).toBeLessThan(diameter * 0.06);
+    expect(Math.min(width, height)).toBeGreaterThan(diameter * 0.97);
+    expect(Math.max(width, height)).toBeLessThan(diameter * 1.07);
   }).toPass({ timeout: 5000 });
+
+  const diameter = desktop.height - 195;
+  await expectSphere(diameter);
+  const firstTile = orb.getByRole("button").first();
+  const top = () => firstTile.evaluate((el) => el.getBoundingClientRect().top);
+  const initialTop = await top();
+  await orb.press("ArrowUp");
+  await expect.poll(top).not.toBe(initialTop);
+  await expectSphere(diameter);
+  await page.setViewportSize(phone);
+  await expectSphere(phone.width * 0.96);
 
   await orb.press("Enter");
   const work = selection(page);
@@ -112,6 +122,12 @@ for (const view of ["ring", "orb"]) {
       await expect(faded).toHaveCSS("opacity", "1");
       await gallery.focus();
       await expect(faded).not.toHaveCSS("opacity", "1");
+    } else {
+      // The former front print is now behind the globe. It must not
+      // intercept the pointer or a Tab press through a gap in the artwork.
+      const rear = works.nth(before.indexOf(1));
+      await expect(rear).toHaveCSS("pointer-events", "none");
+      await expect(rear).toHaveJSProperty("tabIndex", -1);
     }
     // Enter opens the nearest work. Its neighbor should also become solid on selection.
     const front = works.nth(after.indexOf(1));
@@ -125,21 +141,37 @@ for (const view of ["ring", "orb"]) {
   test(`${view} artwork stays clickable at the edge as it grows on hover`, async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`/art?view=${view}`);
-    const name = view === "ring" ? "In the Fire, 2024" : "Buzz, 2025";
-    const piece = page.getByRole("button", { name }).and(page.locator(':not([tabindex="-1"])'));
-    await expect(piece).toBeInViewport();
-    const edge = await piece.evaluate((el, view) => {
-      const { left, top, width, height } = el.getBoundingClientRect();
+    const works = page.getByRole("application").getByRole("button");
+    await expect(works.first()).toBeVisible();
+    const edge = await works.evaluateAll((buttons, view) => {
+      // Pick the largest Ring print or an unobstructed print near the Orb's rim.
+      const candidates = buttons.map((el, index) => {
+        const { left, top, width, height } = el.getBoundingClientRect();
+        const x = left + width / 2;
+        const y = top + height / 2;
+        const score = view === "ring"
+          ? width * height
+          : Math.hypot(x - innerWidth / 2, y - innerHeight / 2);
+        const dx = view === "ring" ? 0 : x > innerWidth / 2 ? -1 : 1;
+        const dy = view === "ring" || y < innerHeight / 2 ? 1 : -1;
+        return { index, x, y, dx, dy, width, score };
+      });
+      const target = candidates.sort((a, b) => b.score - a.score)
+        .find(({ index, x, y, dx, dy }) =>
+          buttons[index].contains(document.elementFromPoint(x, y)) &&
+          buttons[index].contains(document.elementFromPoint(x + 3 * dx, y + 3 * dy)),
+        );
+      if (!target) throw new Error("No unobstructed artwork found");
+      const { index, width, dx, dy } = target;
+      let { x, y } = target;
       // Walk from the center to the actual edge of the tilted button.
-      const dx = view === "ring" ? 0 : -1;
-      let x = left + width / 2;
-      let y = top + height / 2;
-      while (el.contains(document.elementFromPoint(x + dx, y + 1))) {
+      while (buttons[index].contains(document.elementFromPoint(x + dx, y + dy))) {
         x += dx;
-        y++;
+        y += dy;
       }
-      return { x: x - 2 * dx, y: y - 2, width };
+      return { x: x - 2 * dx, y: y - 2 * dy, width, index };
     }, view);
+    const piece = works.nth(edge.index);
     await page.mouse.move(edge.x, edge.y);
     // A hover loop alternates between enlargement and hit testing.
     const enlargedUnderPointer = () => piece.evaluate((el, { x, y, width }) => {
@@ -147,7 +179,7 @@ for (const view of ["ring", "orb"]) {
     }, edge);
     await expect.poll(enlargedUnderPointer).toBe(true);
     await page.mouse.click(edge.x, edge.y);
-    await expect(selection(page)).toHaveAccessibleName(name);
+    await expect(piece).toHaveAttribute("aria-pressed", "true");
   });
 }
 
@@ -204,8 +236,12 @@ test("switching views mid-transition keeps the work open and interactive", async
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/art?work=shattered");
   await expect(selection(page)).toBeVisible();
+  const selector = page.getByRole("group", { name: "Gallery view" });
+  await expect(selector.getByRole("button")).toHaveText(["Ring", "Orb", "Field"]);
+  await expect(selector.locator("svg, img")).toHaveCount(0);
   for (const name of ["Orb", "Ring", "Field"]) {
-    await page.getByRole("button", { name, exact: true }).click();
+    await selector.getByRole("button", { name, exact: true }).click();
+    await expect(selector.getByRole("button", { pressed: true })).toHaveText(name);
   }
   await expect(page.getByRole("application", { name: "Art field" })).toBeVisible();
   await expect(selection(page)).toHaveAccessibleName("Shattered, 2024");

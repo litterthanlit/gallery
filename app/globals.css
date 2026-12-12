@@ -149,9 +149,9 @@ button:focus-visible,
 }
 
 .gallery-view-btn {
+  min-width: clamp(44px, 17vw, 72px);
   min-height: 38px;
-  gap: 8px;
-  padding: 0 18px;
+  padding: 0 8px;
   border-radius: 99px;
   color: #55544f;
   font-size: 14px;
@@ -886,13 +886,7 @@ button:focus-visible,
 
   .gallery-view-btn {
     font-size: 13px;
-    gap: 5px;
     min-height: 36px;
-    padding: 0 11px;
-  }
-
-  .gallery-view-btn svg {
-    width: 17px;
   }
 
   .index-trigger {
@@ -954,11 +948,8 @@ button:focus-visible,
 }
 
 @media (max-width: 360px) {
-  .gallery-view-btn svg, .gesture-hint svg {
+  .gesture-hint svg {
     display: none;
-  }
-  .gallery-view-btn {
-    padding: 0 14px;
   }
   .canvas-focus-nav {
     gap: 6px;

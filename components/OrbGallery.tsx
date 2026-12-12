@@ -18,24 +18,18 @@ import { directionFromDelta, type NavDirection } from "@/lib/canvasLayout";
 import { createOrbRenderer, type OrbPiece, type OrbRenderer } from "@/lib/orbRenderer";
 import { multiply, toCss, toMatrix, type TransformStep } from "@/lib/transform3d";
 import {
-  clampPitch,
-  FACING_POINTER_MIN,
-  facingDirection,
   findOrbNeighbor,
   focusDolly,
   focusRise,
   frontTile,
   lerpAngle,
   ORB_PERSPECTIVE,
-  orbShape,
+  orbRadius,
   perspectiveScale,
-  PITCH_LIMIT,
   placeOnOrb,
   rotatePoint,
   rotationToFront,
   smoothstep,
-  SPIN_PITCH_LIMIT,
-  tiltScale,
   type OrbTile,
 } from "@/lib/orbLayout";
 import type { GalleryViewHandle, PieceRect, Viewport } from "@/lib/transitionTypes";
@@ -62,8 +56,11 @@ type Drag = {
   base: OrbPose;
 };
 
-const IDLE_PITCH = 0.09;
-const IDLE_YAW = 0.45;
+const IDLE_PITCH = 0;
+const IDLE_YAW = Math.PI / 5;
+// Keep horizontal dragging responsive near the poles. Opening a print can
+// tilt farther to bring it face-on.
+const SPIN_PITCH_LIMIT = Math.PI / 3;
 const INTRO_SECONDS = 1.3;
 const INTRO_SPIN = 0.9;
 const FOCUS_DURATION = 490;
@@ -91,11 +88,11 @@ const FOCUS_DIM = 0.88;
 const WHEEL_EXIT = 90;
 const PINCH_EXIT = 70;
 
-function localTransform(tile: OrbTile, lat: number, rise: number, scale: number) {
+function localTransform(tile: OrbTile, rise: number, scale: number) {
   const steps: TransformStep[] = [
     { op: "translate", x: tile.x, y: tile.y, z: tile.z },
     { op: "rotateY", angle: tile.lon },
-    { op: "rotateX", angle: lat },
+    { op: "rotateX", angle: tile.lat },
     { op: "translate", x: 0, y: 0, z: rise },
     { op: "scale", s: scale },
   ];
@@ -107,8 +104,7 @@ function localTransform(tile: OrbTile, lat: number, rise: number, scale: number)
 function prepareTile(tile: OrbTile) {
   return {
     ...tile,
-    normal: facingDirection(tile.lon, tile.lat),
-    rest: localTransform(tile, tile.lat, 0, 1),
+    rest: localTransform(tile, 0, 1),
   };
 }
 
@@ -174,23 +170,18 @@ export function OrbGallery({
   const [isSpinning, setIsSpinning] = useState(false);
   const [transitionActive, setTransitionActiveState] = useState(startHidden);
 
-  const shape = useMemo(
-    () => (viewport ? orbShape(viewport.width, viewport.height) : null),
-    [viewport],
-  );
-  // Sizes that don't depend on direction (zoom range, rises) scale with the width.
-  const radius = shape?.rx ?? 0;
+  const radius = viewport ? orbRadius(viewport.width, viewport.height) : 0;
   const tiles = useMemo(
     () =>
-      viewport && shape
-        ? placeOnOrb(works, shape, viewport.width, viewport.height).map(prepareTile)
+      viewport && radius
+        ? placeOnOrb(works, radius, viewport.width, viewport.height).map(prepareTile)
         : [],
-    [shape, viewport],
+    [radius, viewport],
   );
 
   // Animation state lives in refs; the frame loop reads and paints it.
   const tilesRef = useRef<typeof tiles>([]);
-  const shapeRef = useRef({ rx: 0, ry: 0 });
+  const radiusRef = useRef(0);
   const viewportSizeRef = useRef<Viewport>({ width: 0, height: 0 });
   const poseRef = useRef<OrbPose>({ pitch: IDLE_PITCH, yaw: IDLE_YAW, dolly: 0 });
   const dollyTargetRef = useRef(0);
@@ -232,8 +223,8 @@ export function OrbGallery({
     tilesRef.current = tiles;
     // Dolly is measured in CSS pixels. Preserve the same zoom and focus size
     // when the orb resizes, including changes in the middle of a gesture.
-    if (radius > 0 && shapeRef.current.rx > 0 && radius !== shapeRef.current.rx) {
-      const ratio = radius / shapeRef.current.rx;
+    if (radius > 0 && radiusRef.current > 0 && radius !== radiusRef.current) {
+      const ratio = radius / radiusRef.current;
       poseRef.current.dolly *= ratio;
       dollyTargetRef.current *= ratio;
       const tween = tweenRef.current;
@@ -244,18 +235,7 @@ export function OrbGallery({
       if (dragRef.current) dragRef.current.base.dolly *= ratio;
       if (pinchRef.current) pinchRef.current.dolly *= ratio;
     }
-    // A taller or flatter orb changes each work's latitude, even at the
-    // same width. Retarget an opening work as well as a settled one.
-    if (shape && shape !== shapeRef.current && focusedKeyRef.current) {
-      const tile = tiles.find((item) => item.key === focusedKeyRef.current);
-      if (tile) {
-        const pitch = -tile.openLat;
-        if (tweenRef.current) tweenRef.current.to.pitch = pitch;
-        else poseRef.current.pitch = pitch;
-        if (dragRef.current) dragRef.current.base.pitch = pitch;
-      }
-    }
-    if (shape) shapeRef.current = shape;
+    radiusRef.current = radius;
     if (viewport) viewportSizeRef.current = viewport;
     if (!initialFocusHandledRef.current && tiles.length > 0 && radius > 0) {
       initialFocusHandledRef.current = true;
@@ -269,11 +249,7 @@ export function OrbGallery({
         if (copy) {
           const target = rotationToFront(copy.x, copy.y, copy.z);
           const dolly = focusDolly(radius);
-          poseRef.current = {
-            pitch: clampPitch(target.pitch, PITCH_LIMIT),
-            yaw: target.yaw,
-            dolly,
-          };
+          poseRef.current = { ...target, dolly };
           dollyTargetRef.current = dolly;
           focusAmountsRef.current.clear();
           focusAmountsRef.current.set(copy.key, 1);
@@ -284,7 +260,7 @@ export function OrbGallery({
       }
     }
     requestPaintRef.current();
-  }, [radius, requestedWork, shape, skipBuiltInIntro, tiles, viewport]);
+  }, [radius, requestedWork, skipBuiltInIntro, tiles, viewport]);
 
   // Follow the URL: open the requested work (its copy nearest the front), or
   // return to the overview when it's cleared (e.g. the Back button).
@@ -312,15 +288,13 @@ export function OrbGallery({
   }, []);
 
   const setPose = useCallback((next: OrbPose) => {
-    // Spinning stays near side-on, but never snaps back from a steeper tilt
-    // left by an open piece; it can only move back toward the range.
     const limit = focusedKeyRef.current
-      ? PITCH_LIMIT
+      ? Math.PI / 2
       : Math.max(SPIN_PITCH_LIMIT, Math.abs(poseRef.current.pitch));
     const clamped = {
-      pitch: clampPitch(next.pitch, limit),
+      pitch: clamp(next.pitch, -limit, limit),
       yaw: next.yaw,
-      dolly: clampDolly(next.dolly, shapeRef.current.rx),
+      dolly: clampDolly(next.dolly, radiusRef.current),
     };
     poseRef.current = clamped;
     requestPaintRef.current();
@@ -344,9 +318,9 @@ export function OrbGallery({
       tweenRef.current = {
         from: { ...poseRef.current },
         to: {
-          pitch: clampPitch(to.pitch, toKey ? PITCH_LIMIT : SPIN_PITCH_LIMIT),
+          pitch: toKey ? to.pitch : clamp(to.pitch, -SPIN_PITCH_LIMIT, SPIN_PITCH_LIMIT),
           yaw: to.yaw,
-          dolly: clampDolly(to.dolly, shapeRef.current.rx),
+          dolly: clampDolly(to.dolly, radiusRef.current),
         },
         fromAmounts: new Map(focusAmountsRef.current),
         toKey,
@@ -374,7 +348,7 @@ export function OrbGallery({
       onFocusChangeRef.current(tile.id);
       markInteraction();
       animateTo(
-        { ...target, dolly: focusDolly(shapeRef.current.rx) },
+        { ...target, dolly: focusDolly(radiusRef.current) },
         key,
         hopping ? HOP_DURATION : FOCUS_DURATION,
       );
@@ -446,9 +420,7 @@ export function OrbGallery({
     for (const value of amounts.values()) dim += value;
     dim = Math.min(1, dim);
 
-    // Only the overview needs tilt compensation. An open work has its own fit.
-    const fit = lerp(tiltScale(shapeRef.current, pitch), 1, dim);
-    const spread = (0.55 + 0.45 * intro) * fit;
+    const spread = 0.55 + 0.45 * intro;
     const rigSteps: TransformStep[] = [{ op: "translate", x: 0, y: 0, z: dolly }];
     const stageSteps: TransformStep[] = [
       { op: "rotateX", angle: pitch },
@@ -456,21 +428,26 @@ export function OrbGallery({
       { op: "scale", s: spread },
     ];
     const camera = toMatrix([...rigSteps, ...stageSteps]);
-    // Project the unlifted surface onto the camera's depth axis. Ignoring the
-    // dolly keeps the same work in focus as the visitor zooms in or out.
-    const depth = (point: { x: number; y: number; z: number }) =>
-      point.x * camera[2]! + point.y * camera[6]! + point.z * camera[10]!;
+    // With perspective the horizon is in front of the sphere's center.
+    // The cosine between the surface normal and the ray to the camera is
+    // zero at that rim, even when zoomed. Use it for both fading and hits.
+    const radius = radiusRef.current * spread;
+    const ratio = radius / (ORB_PERSPECTIVE - dolly);
+    const facingFor = (tile: OrbTile) => {
+      const z = (tile.x * camera[2]! + tile.y * camera[6]! + tile.z * camera[10]!) / radius;
+      return (z - ratio) / Math.sqrt(1 + ratio * ratio - 2 * ratio * z);
+    };
     let front = 0;
-    for (const tile of tilesRef.current) front = Math.max(front, depth(tile));
+    for (const tile of tilesRef.current) front = Math.max(front, facingFor(tile));
 
-    const opacityFor = (tile: OrbTile, hover: number, shade: number, amount: number) => {
-      const surface = depthOpacity(depth(tile) / front, "orb", hover);
+    const opacityFor = (facing: number, hover: number, shade: number, amount: number) => {
+      const surface = depthOpacity(facing / front, "orb", hover);
       const fade = Math.max(0, (shade - DIM_FLATTEN) / (1 - DIM_FLATTEN));
       return lerp(surface * (1 - FOCUS_DIM * fade), 1, amount) * Math.min(1, intro * 1.25);
     };
     return {
       pitch, yaw, dolly, intro, spread, amounts, focused, dim,
-      rigSteps, stageSteps, camera, depth, opacityFor,
+      rigSteps, stageSteps, camera, facingFor, opacityFor,
     };
   }, []);
 
@@ -482,12 +459,12 @@ export function OrbGallery({
     const rig = rigRef.current;
     const stage = stageRef.current;
     const list = tilesRef.current;
-    const r = shapeRef.current.rx;
+    const r = radiusRef.current;
     if (!rig || !stage || list.length === 0 || r === 0) return false;
 
     const {
       pitch, yaw, dolly, intro, spread, amounts, focused, dim,
-      rigSteps, stageSteps, camera, depth, opacityFor,
+      rigSteps, stageSteps, camera, facingFor, opacityFor,
     } = readFrame();
     // Keep the highlight while a hovered piece travels into focus.
     const highlighted = focused ?? hoveredKeyRef.current;
@@ -514,7 +491,7 @@ export function OrbGallery({
       const el = elementsRef.current.get(tile.key);
       if (!el) continue;
 
-      const facing = (depth(tile.normal) / spread + 1) / 2;
+      const facing = facingFor(tile);
       const amount = amounts.get(tile.key) ?? 0;
 
       const hover = approach(hoverAmountsRef.current, tile.key, tile.key === highlighted ? 1 : 0, 30);
@@ -529,7 +506,7 @@ export function OrbGallery({
       const resting = tile.tileWidth * (1 + HOVER_LIFT * hover);
       const width = lerp(resting, tile.focusWidth, amount);
       const shade = Math.max(0, dim - amount);
-      const opacity = opacityFor(tile, hover, shade, amount);
+      const opacity = opacityFor(facing, hover, shade, amount);
       // Opening, a piece peels off the orb: it flattens and rises clear of
       // its neighbours, which would otherwise poke through it. The pieces
       // also bend into the orb as it first appears.
@@ -553,13 +530,10 @@ export function OrbGallery({
 
       // Enlarge hovered tiles in place so the rim stays under the pointer.
       // On a hop the incoming piece arcs higher, passing in front of the outgoing
-      // one rather than through it. Opening, a piece turns to face straight
-      // out from the centre, so it lands face-on once the orb turns it to the
-      // front.
+      // one to keep them from intersecting.
       const scale = width / layoutWidth;
       const rise = focusRise(r) * peel + r * HOP_ARC * arc * Math.sin(Math.PI * amount);
-      const lat = lerp(tile.lat, tile.openLat, peel);
-      const local = amount || hover ? localTransform(tile, lat, rise, scale) : tile.rest;
+      const local = amount || hover ? localTransform(tile, rise, scale) : tile.rest;
       const transform = local.css;
       if (appliedTransformRef.current.get(tile.key) !== transform) {
         appliedTransformRef.current.set(tile.key, transform);
@@ -585,15 +559,15 @@ export function OrbGallery({
           height: layoutWidth / tile.aspect,
           // The surface's curvature where the piece sits, risen off it, in
           // the piece's own (scaled) pixels.
-          curveX: (bend * scale * tile.curveX) / (1 + rise * tile.curveX),
-          curveY: (bend * scale * tile.curveY) / (1 + rise * tile.curveY),
+          curveX: (bend * scale) / (r + rise),
+          curveY: (bend * scale) / (r + rise),
           opacity,
         });
       }
 
       const interactive =
         focused === null
-          ? facing >= FACING_POINTER_MIN && intro > 0.85
+          ? facing > 0 && intro > 0.85
           : tile.key === focused;
       if (appliedInteractiveRef.current.get(tile.key) !== interactive) {
         appliedInteractiveRef.current.set(tile.key, interactive);
@@ -604,14 +578,8 @@ export function OrbGallery({
       if (tile.key === focused) {
         titleTile = tile;
         titleWidth = width;
-        const out = facingDirection(tile.lon, lat);
-        titlePoint = rotatePoint(
-          tile.x + out.x * rise,
-          tile.y + out.y * rise,
-          tile.z + out.z * rise,
-          pitch,
-          yaw,
-        );
+        const lift = 1 + rise / r;
+        titlePoint = rotatePoint(tile.x * lift, tile.y * lift, tile.z * lift, pitch, yaw);
       }
     }
 
@@ -644,11 +612,11 @@ export function OrbGallery({
 
   const computePieceRects = useCallback((): PieceRect[] => {
     const list = tilesRef.current;
-    const r = shapeRef.current.rx;
+    const r = radiusRef.current;
     const { width: vw, height: vh } = viewportSizeRef.current;
     if (list.length === 0 || r === 0 || vw < 20) return [];
 
-    const { intro, amounts, focused, dim, camera, opacityFor } = readFrame();
+    const { intro, amounts, focused, dim, camera, facingFor, opacityFor } = readFrame();
     const out: PieceRect[] = [];
 
     for (let i = 0; i < list.length; i += 1) {
@@ -660,7 +628,7 @@ export function OrbGallery({
       const resting = tile.tileWidth * (1 + HOVER_LIFT * hover);
       const width = lerp(resting, tile.focusWidth, amount);
       const shade = Math.max(0, dim - amount);
-      const opacity = opacityFor(tile, hover, shade, amount);
+      const opacity = opacityFor(facingFor(tile), hover, shade, amount);
 
       const peel = 1 - (1 - amount) ** 3;
       const bend =
@@ -672,8 +640,7 @@ export function OrbGallery({
       const layoutHeight = layoutWidth / tile.aspect;
       const scale = width / layoutWidth;
       const rise = focusRise(r) * peel + r * HOP_ARC * arc * Math.sin(Math.PI * amount);
-      const lat = lerp(tile.lat, tile.openLat, peel);
-      const local = amount || hover ? localTransform(tile, lat, rise, scale) : tile.rest;
+      const local = amount || hover ? localTransform(tile, rise, scale) : tile.rest;
       const matrix = multiply(camera, local.matrix);
       const vz = matrix[14]!;
       const pScale = perspectiveScale(vz);
@@ -692,8 +659,8 @@ export function OrbGallery({
         matrix,
         localWidth: layoutWidth,
         localHeight: layoutHeight,
-        curveX: (bend * scale * tile.curveX) / (1 + rise * tile.curveX),
-        curveY: (bend * scale * tile.curveY) / (1 + rise * tile.curveY),
+        curveX: (bend * scale) / (r + rise),
+        curveY: (bend * scale) / (r + rise),
         radius: isFlatOpen ? 1 : 0,
         shadow: isFlatOpen ? 1 : 0,
         focused: tile.key === focused,
@@ -976,7 +943,7 @@ export function OrbGallery({
         return;
       }
       const zoom = event.deltaY * (event.ctrlKey ? 2.4 : 0.6);
-      dollyTargetRef.current = clampDolly(dollyTargetRef.current - zoom, shapeRef.current.rx);
+      dollyTargetRef.current = clampDolly(dollyTargetRef.current - zoom, radiusRef.current);
       requestPaintRef.current();
     };
 
@@ -1041,7 +1008,7 @@ export function OrbGallery({
         return;
       }
       stopTween();
-      const dolly = clampDolly(pinch.dolly + delta * 0.8, shapeRef.current.rx);
+      const dolly = clampDolly(pinch.dolly + delta * 0.8, radiusRef.current);
       dollyTargetRef.current = dolly;
       setPose({ ...poseRef.current, dolly });
       return;
@@ -1079,9 +1046,10 @@ export function OrbGallery({
       const seconds = Math.max(0.008, (now - drag.lastT) / 1000);
       const current = poseRef.current;
       // Follow the finger in screen pixels, including on a zoomed-in globe.
-      const radius = shapeRef.current.rx;
-      const sensitivity = 1.25 / Math.max(1, radius * perspectiveScale(radius + current.dolly));
-      const yawDelta = dx * sensitivity;
+      const radius = radiusRef.current;
+      const sensitivity = 1 / Math.max(1, radius * perspectiveScale(radius + current.dolly));
+      // The visible latitude has a smaller radius as the globe tilts.
+      const yawDelta = dx * sensitivity / Math.max(0.5, Math.cos(current.pitch));
       const pitchDelta = -dy * sensitivity;
       const velocity = velocityRef.current;
       velocity.yaw = clamp(lerp(velocity.yaw, yawDelta / seconds, 0.6), -3.5, 3.5);

@@ -1,14 +1,6 @@
 import type { Work } from "@/data/works";
 import type { NavDirection } from "@/lib/canvasLayout";
 
-/** The orb follows the available space, from wide on desktop to tall on phones. */
-export type OrbShape = {
-  /** Horizontal (equatorial) radius. */
-  rx: number;
-  /** Vertical (polar) radius. */
-  ry: number;
-};
-
 /** One placement of a work on the orb. Works repeat so the orb reads full. */
 export type OrbTile = Work & {
   key: string;
@@ -19,11 +11,6 @@ export type OrbTile = Work & {
   /** CSS `rotateY(lon) rotateX(lat)` turns the tile to lie flat on the surface at (x, y, z). */
   lon: number;
   lat: number;
-  /** `lat` for facing straight out from the centre, as an open piece does so it lands face-on. */
-  openLat: number;
-  /** Surface curvature (1 / radius) along the tile's width and its height. */
-  curveX: number;
-  curveY: number;
   /** Resting size (pre-perspective) on the surface. */
   tileWidth: number;
   /** Size (pre-perspective) that fills the frame when focused. */
@@ -36,43 +23,17 @@ export type OrbTile = Work & {
 };
 
 export const ORB_PERSPECTIVE = 1500;
-export const PITCH_LIMIT = 1.4;
-/**
- * Free spinning keeps the orb near side-on. Opening a piece near a pole
- * may tilt further, up to PITCH_LIMIT, to face it.
- */
-export const SPIN_PITCH_LIMIT = 0.6;
-export const FACING_POINTER_MIN = 0.5;
 
-/** Aim for roughly this many tiles; rounded up to whole catalog passes. */
+/** Aim for roughly this many tiles, rounded up to whole catalog passes. */
 const TILE_TARGET = 48;
-/** Share of the average tile spacing each tile's longest side takes. */
-const TILE_FILL = 0.76;
 
-export function orbShape(viewportWidth: number, viewportHeight: number): OrbShape {
-  // Fit the projected silhouette between the controls. Limit the aspect ratio
-  // so the globe retains its curvature in ultrawide and tall windows.
-  const gutter = viewportHeight <= 600 ? 68 : 78 + Math.min(48, viewportHeight * 0.0375);
-  const halfHeight = Math.max(viewportHeight * 0.25, viewportHeight / 2 - gutter);
-  const halfWidth = Math.min(viewportWidth * 0.47, halfHeight / 0.62);
-  // Perspective magnifies the rim. Invert that projection, leaving room
-  // in front of the camera for zoom and the arc between open pieces.
-  const maxRadius = ORB_PERSPECTIVE * 0.45;
-  const rx = Math.min(maxRadius, halfWidth / Math.hypot(1, halfWidth / ORB_PERSPECTIVE));
-  const ry = Math.min(maxRadius, rx * 1.3, halfHeight * Math.sqrt(1 - (rx / ORB_PERSPECTIVE) ** 2));
-  return { rx, ry };
-}
-
-/** A wide orb gets taller when tilted. Keep the nearer rim clear of the controls. */
-export function tiltScale({ rx, ry }: OrbShape, pitch: number): number {
-  if (ry >= rx) return 1;
-  const height = ry / Math.sqrt(1 - (rx / ORB_PERSPECTIVE) ** 2);
-  // The bounding line in view space is |y| + slope * z = height.
-  // Rotate it into the orb's frame to find the tilted ellipse's extent.
-  const slope = height / ORB_PERSPECTIVE;
-  const sin = Math.abs(Math.sin(pitch));
-  const cos = Math.cos(pitch);
-  return height / Math.hypot(ry * (cos - slope * sin), rx * (sin + slope * cos));
+export function orbRadius(viewportWidth: number, viewportHeight: number): number {
+  // Fit a circle between the controls or just inside the edges of a phone.
+  // Invert the perspective magnification at the silhouette, leaving headroom
+  // for zoom and the arc between open works.
+  const gutter = Math.min(viewportHeight / 4, 64 + Math.min(48, viewportHeight * 0.0375));
+  const projected = Math.min(viewportWidth * 0.48, viewportHeight / 2 - gutter);
+  return Math.min(ORB_PERSPECTIVE * 0.45, projected / Math.hypot(1, projected / ORB_PERSPECTIVE));
 }
 
 export function focusDolly(radius: number): number {
@@ -87,15 +48,6 @@ export function focusRise(radius: number): number {
 /** Perspective magnification at depth `z` (toward camera is positive). */
 export function perspectiveScale(z: number, perspective = ORB_PERSPECTIVE): number {
   return perspective / Math.max(40, perspective - z);
-}
-
-/** Unit vector a tile turned by CSS `rotateY(lon) rotateX(lat)` faces along. */
-export function facingDirection(lon: number, lat: number): { x: number; y: number; z: number } {
-  return {
-    x: Math.cos(lat) * Math.sin(lon),
-    y: -Math.sin(lat),
-    z: Math.cos(lat) * Math.cos(lon),
-  };
 }
 
 function tileCount(catalogSize: number): number {
@@ -140,96 +92,75 @@ function assignWorks(
   });
 }
 
-/** Surface area of the orb from the south pole up to latitude `beta`, as a table to invert. */
-function areaTable({ rx, ry }: OrbShape, steps = 512): { beta: number; area: number }[] {
-  const table = [{ beta: -Math.PI / 2, area: 0 }];
-  // Area of the band at parametric latitude b, per unit of b.
-  const band = (b: number) =>
-    2 * Math.PI * rx * Math.cos(b) * Math.hypot(rx * Math.sin(b), ry * Math.cos(b));
-  for (let step = 1; step <= steps; step += 1) {
-    const from = table[step - 1]!;
-    const beta = -Math.PI / 2 + (Math.PI * step) / steps;
-    table.push({ beta, area: from.area + ((band(from.beta) + band(beta)) / 2) * (beta - from.beta) });
-  }
-  return table;
-}
-
-function latitudeAtArea(table: { beta: number; area: number }[], area: number): number {
-  const next = table.findIndex((row) => row.area >= area);
-  if (next <= 0) return table[Math.max(0, next)]!.beta;
-  const a = table[next - 1]!;
-  const b = table[next]!;
-  return a.beta + ((area - a.area) / (b.area - a.area)) * (b.beta - a.beta);
-}
-
 /**
- * Fibonacci spiral over the orb in CSS 3D space (+X right, +Y down, +Z toward
- * the camera), spaced by equal surface area so the squashed orb stays evenly
- * covered.
+ * Stagger prints in latitude bands on a unit sphere. Allocate each band a
+ * share of the catalog proportional to its circumference. Rounding cumulative
+ * totals keeps the exact number of slots even as works are added or removed.
  */
+function sphereSlots(count: number) {
+  const rows = Math.round(Math.sqrt(count));
+  const step = Math.PI / (rows + 0.5);
+  const latitudes = Array.from({ length: rows }, (_, i) => ((rows - 1) / 2 - i) * step);
+  const total = latitudes.reduce((sum, lat) => sum + Math.cos(lat), 0);
+  let allocated = 0;
+  let weight = 0;
+  return latitudes.flatMap((lat, row) => {
+    const ring = Math.cos(lat);
+    weight += ring;
+    const end = Math.round(count * weight / total);
+    const size = end - allocated;
+    allocated = end;
+    // The poleward edge is narrower than the middle of a band. Fit the
+    // print there, including a gap for the slight enlargement on hover.
+    const edge = Math.cos(Math.abs(lat) + step / 2);
+    const width = 2 * Math.atan(edge * Math.tan(Math.PI / size)) * 0.8;
+    const height = step * 0.88;
+    // Pair the hemispheres so repeat prints can sit exactly opposite.
+    const offset = Math.min(row, rows - 1 - row) % 2 === 0 ? 0.5 : 0;
+    return Array.from({ length: size }, (_, i) => {
+      const lon = (lat < 0 ? Math.PI : 0) - (i + offset) * 2 * Math.PI / size;
+      return {
+        x: ring * Math.sin(lon),
+        y: -Math.sin(lat),
+        z: ring * Math.cos(lon),
+        lat, lon, width, height,
+      };
+    });
+  });
+}
+
 export function placeOnOrb(
   catalog: Work[],
-  shape: OrbShape,
+  radius: number,
   viewportWidth: number,
   viewportHeight: number,
 ): OrbTile[] {
   const count = tileCount(catalog.length);
   if (count === 0) return [];
-  const { rx, ry } = shape;
-
-  const table = areaTable(shape);
-  const totalArea = table[table.length - 1]!.area;
-  const golden = Math.PI * (3 - Math.sqrt(5));
-  // Assign the catalog on a unit sphere so a change of aspect ratio never
-  // shuffles the works. Only their surface positions adapt to the viewport.
-  const slots = Array.from({ length: count }, (_, index) => {
-    const fraction = (index + 0.5) / count;
-    const y = 2 * fraction - 1;
-    const ring = Math.sqrt(1 - y * y);
-    const theta = golden * index;
-    return { x: Math.cos(theta) * ring, y, z: Math.sin(theta) * ring, fraction, theta };
-  });
+  const slots = sphereSlots(count);
   const assigned = assignWorks(slots, catalog);
-  const points = slots.map(({ fraction, theta }) => {
-    const beta = latitudeAtArea(table, totalArea * (1 - fraction));
-    const ring = rx * Math.cos(beta);
-    return { x: Math.cos(theta) * ring, y: -ry * Math.sin(beta), z: Math.sin(theta) * ring, beta };
-  });
-
-  const spacing = Math.sqrt(totalArea / count);
-  const box = spacing * TILE_FILL;
-  const restScale = perspectiveScale(rx) * 1.1;
+  const restScale = perspectiveScale(radius) * 1.1;
+  const frontScale = perspectiveScale(radius + focusRise(radius) + focusDolly(radius));
   const compact = viewportWidth < 640;
   const maxW = viewportWidth * (compact ? 0.84 : 0.6);
   const maxH = viewportHeight * (compact ? 0.56 : 0.62);
 
   const seen = new Map<string, number>();
-  return points.map((point, index) => {
+  return slots.map((slot, index) => {
     const work = assigned[index]!;
     const copy = seen.get(work.id) ?? 0;
     seen.set(work.id, copy + 1);
     const aspect = work.width / work.height;
-    const tileWidth = aspect >= 1 ? box : box * aspect;
-    // Open, the piece sits on the line out through its point, risen and dollied.
-    const frontScale = perspectiveScale(
-      Math.hypot(point.x, point.y, point.z) + focusRise(rx) + focusDolly(rx),
-    );
+    const tileWidth = radius * Math.min(slot.width, slot.height * aspect);
     const focusWidth = Math.min(maxW, maxH * aspect) / frontScale;
-    const ring = Math.hypot(point.x, point.z);
-    // Principal curvatures of the squashed sphere: along the meridian (down
-    // the tile) and the parallel (across it).
-    const stretch = Math.hypot(rx * Math.sin(point.beta), ry * Math.cos(point.beta));
     return {
       ...work,
       key: `${work.id}~${copy}`,
-      x: point.x,
-      y: point.y,
-      z: point.z,
-      lon: Math.atan2(point.x, point.z),
-      lat: -Math.atan2(point.y / (ry * ry), ring / (rx * rx)),
-      openLat: -Math.atan2(point.y, ring),
-      curveX: ry / (rx * stretch),
-      curveY: (rx * ry) / stretch ** 3,
+      x: radius * slot.x,
+      y: radius * slot.y,
+      z: radius * slot.z,
+      lon: slot.lon,
+      lat: slot.lat,
       tileWidth,
       focusWidth,
       aspect,
@@ -278,10 +209,6 @@ export function lerpAngle(from: number, to: number, t: number): number {
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
   return from + diff * t;
-}
-
-export function clampPitch(pitch: number, limit = PITCH_LIMIT): number {
-  return Math.min(limit, Math.max(-limit, pitch));
 }
 
 export function smoothstep(t: number): number {

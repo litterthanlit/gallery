@@ -55,7 +55,6 @@ export function GalleryHeader({
             className="gallery-view-btn"
             onClick={() => onViewChange(name)}
           >
-            <GalleryIcon name={name} />
             {name[0].toUpperCase() + name.slice(1)}
           </button>
         ))}
