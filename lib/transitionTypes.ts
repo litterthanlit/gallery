@@ -53,12 +53,8 @@ export type PieceRect = {
 };
 
 export type GalleryViewHandle = {
-  /** Capture the exact live screen-space state of every visible piece right now. */
-  captureSnapshot: () => PieceRect[];
-  /** Query the live target state of every piece in this view. */
+  /** Live projection, borrowed until the next frame. */
   getTargets: () => PieceRect[];
-  /** Hide or show the view's pieces while the transition stage draws them. */
-  setTransitionActive: (active: boolean) => void;
-  /** Called on the exact frame the transition finishes and hands control back. */
-  onTransitionComplete: () => void;
+  /** Hand painting back to the mounted view on this frame. */
+  reveal: () => void;
 };
