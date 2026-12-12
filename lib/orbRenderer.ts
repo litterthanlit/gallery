@@ -1,11 +1,11 @@
+import { CURVE_GRID as GRID, renderScale } from "@/lib/renderScale";
+
 /**
  * Draws the orb's pieces as smoothly bent surfaces with WebGL 2, matching
  * the CSS 3D scene they sit behind: same camera (`perspective` from the
  * viewport centre), same pixels, same transforms (see `transform3d.ts`).
  */
 
-/** Grid cells across each piece; plenty for the curve to read as smooth. */
-const GRID = 16;
 /** View depth mapped onto the depth buffer, in CSS pixels either side of the screen. */
 const DEPTH_RANGE = 4000;
 const PLACEHOLDER = [235 / 255, 230 / 255, 223 / 255] as const;
@@ -35,8 +35,7 @@ export type OrbScene = {
 export type OrbRenderer = {
   /** False once the context is lost (until restored); draw then does nothing. */
   readonly ready: boolean;
-  /** Draw a frame. Returns true while some piece still waits on its image. */
-  draw(scene: OrbScene): boolean;
+  draw(scene: OrbScene): void;
   dispose(): void;
 };
 
@@ -73,7 +72,7 @@ void main() {
 }`;
 
 const FRAGMENT = `#version 300 es
-precision mediump float;
+precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_image;
 uniform bool u_loaded;
@@ -83,23 +82,25 @@ out vec4 color;
 
 void main() {
   vec4 texel = u_loaded ? texture(u_image, v_uv) : vec4(u_placeholder, 1.0);
-  color = texel * u_opacity;
+  // Soften the outermost pixel of each print without multisampling the canvas.
+  vec2 edge = min(v_uv, 1.0 - v_uv) / max(fwidth(v_uv), vec2(0.00001));
+  color = texel * (u_opacity * smoothstep(0.0, 1.0, min(edge.x, edge.y)));
 }`;
 
 type Gpu = {
   gl: WebGL2RenderingContext;
   program: WebGLProgram;
   vao: WebGLVertexArrayObject;
+  vertices: WebGLBuffer;
+  indices: WebGLBuffer;
   indexCount: number;
   uniforms: Record<string, WebGLUniformLocation | null>;
-  /** Anisotropic filtering keeps pieces at steep angles near the rim crisp. */
-  anisotropy: { pname: number; level: number } | null;
   textures: Map<string, WebGLTexture>;
 };
 
 /** Returns null where WebGL 2 isn't available; the gallery then shows flat images. */
 export function createOrbRenderer(canvas: HTMLCanvasElement): OrbRenderer | null {
-  const gl = canvas.getContext("webgl2", { alpha: true, antialias: true, premultipliedAlpha: true });
+  const gl = canvas.getContext("webgl2", { alpha: true, antialias: false, premultipliedAlpha: true });
   if (!gl) return null;
 
   let gpu: Gpu | null = setUp(gl);
@@ -120,7 +121,7 @@ export function createOrbRenderer(canvas: HTMLCanvasElement): OrbRenderer | null
       return gpu !== null;
     },
     draw(scene) {
-      return gpu ? drawScene(gpu, canvas, scene) : false;
+      if (gpu) drawScene(gpu, canvas, scene);
     },
     dispose() {
       canvas.removeEventListener("webglcontextlost", onLost);
@@ -129,6 +130,8 @@ export function createOrbRenderer(canvas: HTMLCanvasElement): OrbRenderer | null
       for (const texture of gpu.textures.values()) gl.deleteTexture(texture);
       gl.deleteProgram(gpu.program);
       gl.deleteVertexArray(gpu.vao);
+      gl.deleteBuffer(gpu.vertices);
+      gl.deleteBuffer(gpu.indices);
       gpu = null;
     },
   };
@@ -137,7 +140,11 @@ export function createOrbRenderer(canvas: HTMLCanvasElement): OrbRenderer | null
 function setUp(gl: WebGL2RenderingContext): Gpu | null {
   const program = link(gl, VERTEX, FRAGMENT);
   const vao = gl.createVertexArray();
-  if (!program || !vao) return null;
+  if (!program || !vao) {
+    gl.deleteProgram(program);
+    gl.deleteVertexArray(vao);
+    return null;
+  }
 
   const vertices: number[] = [];
   for (let row = 0; row <= GRID; row += 1) {
@@ -152,12 +159,14 @@ function setUp(gl: WebGL2RenderingContext): Gpu | null {
     }
   }
   gl.bindVertexArray(vao);
-  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  const vertexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STATIC_DRAW);
   const position = gl.getAttribLocation(program, "a_grid");
   gl.enableVertexAttribArray(position);
   gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
-  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  const indexBuffer = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
   gl.bindVertexArray(null);
 
@@ -166,36 +175,39 @@ function setUp(gl: WebGL2RenderingContext): Gpu | null {
       (name) => [name, gl.getUniformLocation(program, name)],
     ),
   );
-  const anisotropic = gl.getExtension("EXT_texture_filter_anisotropic");
-  const anisotropy = anisotropic
-    ? {
-        pname: anisotropic.TEXTURE_MAX_ANISOTROPY_EXT,
-        level: Math.min(8, gl.getParameter(anisotropic.MAX_TEXTURE_MAX_ANISOTROPY_EXT) as number),
-      }
-    : null;
-
-  return { gl, program, vao, indexCount: indices.length, uniforms, anisotropy, textures: new Map() };
+  return {
+    gl, program, vao, vertices: vertexBuffer, indices: indexBuffer,
+    indexCount: indices.length, uniforms, textures: new Map(),
+  };
 }
 
 function link(gl: WebGL2RenderingContext, vertex: string, fragment: string): WebGLProgram | null {
   const program = gl.createProgram();
+  if (!program) return null;
   for (const [type, source] of [
     [gl.VERTEX_SHADER, vertex],
     [gl.FRAGMENT_SHADER, fragment],
   ] as const) {
     const shader = gl.createShader(type);
-    if (!shader) return null;
+    if (!shader) {
+      gl.deleteProgram(program);
+      return null;
+    }
     gl.shaderSource(shader, source);
     gl.compileShader(shader);
     if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
       console.error(gl.getShaderInfoLog(shader));
+      gl.deleteShader(shader);
+      gl.deleteProgram(program);
       return null;
     }
     gl.attachShader(program, shader);
+    gl.deleteShader(shader);
   }
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
     console.error(gl.getProgramInfoLog(program));
+    gl.deleteProgram(program);
     return null;
   }
   return program;
@@ -218,14 +230,13 @@ function textureFor(gpu: Gpu, image: HTMLImageElement): WebGLTexture | null {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  if (gpu.anisotropy) gl.texParameterf(gl.TEXTURE_2D, gpu.anisotropy.pname, gpu.anisotropy.level);
   gpu.textures.set(source, texture);
   return texture;
 }
 
-function drawScene(gpu: Gpu, canvas: HTMLCanvasElement, scene: OrbScene): boolean {
+function drawScene(gpu: Gpu, canvas: HTMLCanvasElement, scene: OrbScene): void {
   const { gl, uniforms } = gpu;
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const dpr = renderScale(scene.width, scene.height);
   const width = Math.round(scene.width * dpr);
   const height = Math.round(scene.height * dpr);
   if (canvas.width !== width || canvas.height !== height) {
@@ -254,10 +265,8 @@ function drawScene(gpu: Gpu, canvas: HTMLCanvasElement, scene: OrbScene): boolea
   const pieces = scene.pieces
     .filter((piece) => piece.opacity > 0.001)
     .sort((a, b) => a.matrix[14]! - b.matrix[14]!);
-  let waiting = false;
   for (const piece of pieces) {
     const texture = textureFor(gpu, piece.image);
-    if (!texture) waiting ||= !piece.image.complete;
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(uniforms.u_loaded!, texture ? 1 : 0);
     gl.uniformMatrix4fv(uniforms.u_matrix!, false, piece.matrix);
@@ -267,5 +276,4 @@ function drawScene(gpu: Gpu, canvas: HTMLCanvasElement, scene: OrbScene): boolea
     gl.drawElements(gl.TRIANGLES, gpu.indexCount, gl.UNSIGNED_SHORT, 0);
   }
   gl.bindVertexArray(null);
-  return waiting;
 }

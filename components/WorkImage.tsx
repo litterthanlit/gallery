@@ -1,15 +1,18 @@
 "use client";
 
 import Image from "next/image";
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState, type RefCallback } from "react";
 import type { Work } from "@/data/works";
 import { withBase } from "@/lib/basePath";
 
 /** Must match `images.qualities` in next.config.ts. */
-const TILE_QUALITY = 70;
+export const TILE_QUALITY = 62;
 const DETAIL_QUALITY = 85;
 /** Keep the sharp layer around while a piece shrinks back, so it doesn't pop. */
 const DETAIL_LINGER_MS = 900;
+
+// Connect just the open video to the controls outside the moving tile.
+export const ActiveVideoRef = createContext<RefCallback<HTMLVideoElement> | null>(null);
 
 type WorkImageProps = {
   work: Work;
@@ -21,10 +24,6 @@ type WorkImageProps = {
   detail: boolean;
   loading?: "lazy" | "eager";
 };
-
-function prefersReducedMotion(): boolean {
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
 
 /**
  * A work as two layers: a small optimized tile that always loads, and a
@@ -45,15 +44,20 @@ export function WorkImage({
   if (detail && !lingering) setLingering(true);
 
   useEffect(() => {
-    if (detail) return;
+    if (detail || !lingering) return;
     const timer = window.setTimeout(() => {
       setLingering(false);
       setDetailLoaded(false);
     }, DETAIL_LINGER_MS);
     return () => window.clearTimeout(timer);
-  }, [detail]);
+  }, [detail, lingering]);
 
+  const videoRef = useContext(ActiveVideoRef);
   const showDetail = !animated && (detail || lingering);
+  // Some films start on black. Keep a sharp still for reduced motion until
+  // the visitor explicitly presses Play, without preloading the film.
+  const showPoster = showDetail && work.video && !detailLoaded &&
+    typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   return (
     <>
@@ -62,7 +66,7 @@ export function WorkImage({
         alt=""
         width={work.width}
         height={work.height}
-        sizes={tileSizes}
+        sizes={showPoster ? detailSizes : tileSizes}
         quality={TILE_QUALITY}
         loading={loading}
         unoptimized={animated}
@@ -71,27 +75,15 @@ export function WorkImage({
       />
       {showDetail && work.video ? (
         <video
-          ref={(el) => {
-            // React doesn't reflect `muted` as an attribute; set it before
-            // playback so autoplay policies allow it.
-            if (!el) return;
-            el.muted = true;
-            el.defaultMuted = true;
-            if (!prefersReducedMotion()) void el.play().catch(() => {});
-          }}
-          poster={withBase(work.src)}
+          ref={detail ? videoRef : null}
           width={work.width}
           height={work.height}
           muted
           loop
           playsInline
-          preload="auto"
+          preload="none"
           aria-hidden="true"
           onPlaying={() => setDetailLoaded(true)}
-          // Reduced motion: no autoplay, but still show the sharp first frame.
-          onLoadedData={() => {
-            if (prefersReducedMotion()) setDetailLoaded(true);
-          }}
           className={`canvas-work-image-detail${detailLoaded ? " is-loaded" : ""}`}
         >
           {work.video.map((source) => (

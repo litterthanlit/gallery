@@ -10,16 +10,18 @@ import {
   useRef,
   useState,
 } from "react";
+import { GalleryCaption } from "@/components/GalleryCaption";
 import { works } from "@/data/works";
 import { OrbWork } from "@/components/OrbWork";
-import { easeInOutCubic, lerp } from "@/lib/camera";
+import { clamp, depthOpacity, easeCameraMove, lerp } from "@/lib/camera";
 import { directionFromDelta, type NavDirection } from "@/lib/canvasLayout";
-import { lerpAngle } from "@/lib/orbLayout";
+import { lerpAngle, ORB_PERSPECTIVE } from "@/lib/orbLayout";
 import {
   clampPitch,
+  createRingProjector,
   frontTile,
+  INITIAL_YAW,
   placeOnRing,
-  project,
   RELIEF,
   restPitch,
   ringView,
@@ -41,6 +43,24 @@ type Tween = {
   duration: number;
 };
 
+type TileElement = {
+  button: HTMLButtonElement;
+  image?: HTMLImageElement;
+  depth: number;
+  width?: number;
+  opacity?: number;
+  layer?: number;
+  interactive?: boolean;
+};
+
+type SwipeOffset = {
+  key: string;
+  x: number;
+  y: number;
+  release: number | null;
+  scale: number;
+};
+
 type Drag = {
   pointerId: number;
   startX: number;
@@ -52,26 +72,34 @@ type Drag = {
   base: RingPose;
 };
 
-const IDLE_YAW = 0.2;
 const INTRO_SECONDS = 1.8;
 const INTRO_SPIN = 0.7;
 const FOCUS_PITCH = 0.16;
-const FOCUS_DURATION = 760;
-const HOP_DURATION = 600;
-const UNFOCUS_DURATION = 520;
+const FOCUS_DURATION = 490;
+const HOP_DURATION = 390;
+const UNFOCUS_DURATION = 340;
 const PITCH_SENSITIVITY = 0.0028;
 const FOCUS_DRAG_SENSITIVITY = 0.0018;
-const INERTIA_FRICTION = 0.94;
+const INERTIA_FRICTION = 0.91;
 const INERTIA_MIN = 0.01;
 const AUTO_SPIN_SPEED = 0.045;
 const AUTO_SPIN_DELAY = 2600;
 const AUTO_SPIN_RAMP = 1800;
 const SWIPE_MIN_DISTANCE = 56;
 const DRAG_THRESHOLD = 4;
-const HOVER_LIFT = 0.08;
+const HOVER_LIFT = 0.055;
 const FOCUS_DIM = 0.85;
 const WHEEL_EXIT = 90;
 const PINCH_EXIT = 70;
+
+// Turn the prints along the rim, flattening them as they come forward.
+function tileTilt(x: number, radius: number, focus: number) {
+  // Account for the off-axis camera too. Even zoomed in on a wide display,
+  // the outermost prints must never show their reverse side.
+  const limit = 1.22 - Math.atan(Math.abs(x) / ORB_PERSPECTIVE);
+  const tilt = Math.sign(x) * Math.min(limit, 0.78 * Math.abs(x) / radius);
+  return tilt * (1 - focus);
+}
 
 function clampDolly(value: number, radius: number): number {
   return Math.min(radius * 0.55, Math.max(-radius * 0.7, value));
@@ -107,6 +135,8 @@ type RingGalleryProps = {
   startHidden?: boolean;
   /** Skip the legacy fade-in intro when TransitionStage drives entry/morphs. */
   skipBuiltInIntro?: boolean;
+  /** Freeze the idle spin and swell while retaining direct interaction. */
+  paused?: boolean;
 };
 
 export function RingGallery({
@@ -116,6 +146,7 @@ export function RingGallery({
   handleRef,
   startHidden = false,
   skipBuiltInIntro = false,
+  paused = false,
 }: RingGalleryProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const titleRef = useRef<HTMLDivElement>(null);
@@ -142,7 +173,7 @@ export function RingGallery({
   const tilesRef = useRef<RingTile[]>([]);
   const viewRef = useRef<RingView | null>(null);
   const viewportSizeRef = useRef<Viewport>({ width: 0, height: 0 });
-  const poseRef = useRef<RingPose>({ yaw: IDLE_YAW, pitch: 0.26, dolly: 0 });
+  const poseRef = useRef<RingPose>({ yaw: INITIAL_YAW, pitch: 0.26, dolly: 0 });
   const restPitchRef = useRef(0.26);
   const dollyTargetRef = useRef(0);
   const velocityRef = useRef({ yaw: 0, pitch: 0 });
@@ -153,26 +184,26 @@ export function RingGallery({
   const transitionActiveRef = useRef(startHidden);
   const initialFocusHandledRef = useRef(false);
   const clockRef = useRef(0);
-  const dirtyRef = useRef(true);
+  const requestFrameRef = useRef<() => void>(() => {});
   const lastInteractionRef = useRef(0);
   const reducedMotionRef = useRef(false);
+  const pausedRef = useRef(paused);
   const focusedKeyRef = useRef<string | null>(null);
   const hoveredKeyRef = useRef<string | null>(null);
-  const elementsRef = useRef(new Map<string, HTMLButtonElement>());
-  const imagesRef = useRef(new Map<string, HTMLImageElement>());
-  const appliedWidthRef = useRef(new Map<string, number>());
-  const appliedInteractiveRef = useRef(new Map<string, boolean>());
-  const appliedLayerRef = useRef(new Map<string, number>());
+  const elementsRef = useRef(new Map<string, TileElement>());
+  const layersRef = useRef<TileElement[]>([]);
+  const targetsRef = useRef<PieceRect[] | null>(null);
   const pointersRef = useRef(new Map<number, { x: number; y: number }>());
   const pinchRef = useRef<{ distance: number; dolly: number } | null>(null);
   const dragRef = useRef<Drag | null>(null);
+  const swipeRef = useRef<SwipeOffset | null>(null);
   const suppressClickRef = useRef(false);
   const wheelNavAtRef = useRef(0);
-  const wheelExitRef = useRef({ total: 0, at: 0 });
+  const wheelExitRef = useRef({ total: 0, at: 0, closing: false });
   const onFocusChangeRef = useRef(onFocusChange);
   const focusTileRef = useRef<(key: string) => void>(() => {});
   const unfocusRef = useRef<() => void>(() => {});
-  const projectedRef = useRef<Projected>({ x: 0, y: 0, side: 0, depth: 0, scale: 1 });
+  const projectedRef = useRef<Projected>({ x: 0, y: 0, side: 0, along: 0, depth: 0, scale: 1 });
   const compactRef = useRef(compact);
 
   useEffect(() => {
@@ -180,16 +211,46 @@ export function RingGallery({
   }, [onFocusChange]);
 
   useLayoutEffect(() => {
+    pausedRef.current = paused;
+    if (paused) velocityRef.current = { yaw: 0, pitch: 0 };
+    requestFrameRef.current();
+  }, [paused]);
+
+  useLayoutEffect(() => {
     if (!viewport || !view) return;
-    const first = viewRef.current === null;
+    const previous = viewRef.current;
+    const first = previous === null;
+    if (previous && previous.radius > 0 && previous.radius !== view.radius) {
+      // Dolly is in world pixels. Keep zoom proportional on rotation or resize,
+      // including a gesture or focus transition in progress.
+      const ratio = view.radius / previous.radius;
+      poseRef.current.dolly *= ratio;
+      dollyTargetRef.current *= ratio;
+      const tween = tweenRef.current;
+      if (tween) {
+        tween.from.dolly *= ratio;
+        tween.to.dolly *= ratio;
+      }
+      if (pinchRef.current) pinchRef.current.dolly *= ratio;
+      if (dragRef.current) dragRef.current.base.dolly *= ratio;
+    }
+    targetsRef.current = null;
     tilesRef.current = tiles;
     viewRef.current = view;
+    const previousSize = viewportSizeRef.current;
+    const previousPitch = restPitch(previousSize.width, previousSize.height);
     viewportSizeRef.current = viewport;
     compactRef.current = viewport.width < 640;
     const pitch = restPitch(viewport.width, viewport.height);
-    if (first || focusedKeyRef.current === null) {
+    if (first || pitch !== previousPitch || focusedKeyRef.current === null) {
       restPitchRef.current = pitch;
-      if (first) poseRef.current = { ...poseRef.current, pitch };
+    }
+    if (first) {
+      poseRef.current.pitch = pitch;
+    } else if (pitch !== previousPitch && focusedKeyRef.current === null) {
+      // Keep user tilt relative to the new orientation even with drift off.
+      const overview = tweenRef.current?.to ?? poseRef.current;
+      overview.pitch = clampPitch(overview.pitch + pitch - previousPitch);
     }
     // If mounted with a work already open (e.g. switching views while focused),
     // snap straight to its open pose so the morph lands directly on it.
@@ -216,7 +277,7 @@ export function RingGallery({
         }
       }
     }
-    dirtyRef.current = true;
+    requestFrameRef.current();
   }, [requestedWork, skipBuiltInIntro, tiles, view, viewport]);
 
   // Follow the URL: open the requested work (its copy nearest the front), or
@@ -248,7 +309,7 @@ export function RingGallery({
       pitch: clampPitch(next.pitch),
       dolly: clampDolly(next.dolly, viewRef.current?.radius ?? 0),
     };
-    dirtyRef.current = true;
+    requestFrameRef.current();
   }, []);
 
   /** Stop a running tween, landing focus amounts where they were headed. */
@@ -260,7 +321,7 @@ export function RingGallery({
     amounts.clear();
     if (tween.toKey) amounts.set(tween.toKey, 1);
     dollyTargetRef.current = poseRef.current.dolly;
-    dirtyRef.current = true;
+    requestFrameRef.current();
   }, []);
 
   const animateTo = useCallback(
@@ -278,7 +339,7 @@ export function RingGallery({
         start: performance.now(),
         duration: reducedMotionRef.current ? 1 : duration,
       };
-      dirtyRef.current = true;
+      requestFrameRef.current();
     },
     [],
   );
@@ -287,9 +348,16 @@ export function RingGallery({
     (key: string) => {
       const tile = tilesRef.current.find((item) => item.key === key);
       if (!tile) return;
-      const hopping = focusedKeyRef.current !== null;
+      const previous = focusedKeyRef.current;
+      const hopping = previous !== null;
       if (!hopping) restPitchRef.current = poseRef.current.pitch;
+      if (previous && elementsRef.current.get(previous)?.button === document.activeElement) {
+        // A keyboard-activated tile shouldn't keep focus after it recedes.
+        elementsRef.current.get(key)?.button.focus({ preventScroll: true });
+      }
       focusedKeyRef.current = key;
+      wheelExitRef.current.total = 0;
+      wheelExitRef.current.closing = false;
       setFocusedKey(key);
       setHintVisible(false);
       onFocusChangeRef.current(tile.id);
@@ -341,21 +409,23 @@ export function RingGallery({
 
   const turnBy = useCallback(
     (dYaw: number, dPitch: number) => {
-      const current = poseRef.current;
+      // Count all arrow presses, even when the previous turn hasn't landed.
+      const current = tweenRef.current?.to ?? poseRef.current;
       markInteraction();
       setHintVisible(false);
       animateTo(
         { yaw: current.yaw + dYaw, pitch: current.pitch + dPitch, dolly: current.dolly },
         null,
-        460,
+        260,
       );
     },
     [animateTo, markInteraction],
   );
 
-  /** Write every tile's transform straight to the DOM. Returns true while hover easing is still settling. */
-  const paint = useCallback(
-    (dt: number): boolean => {
+  // Share one projection between the live DOM and transition snapshots.
+  // Snapshots read the current hover amounts without advancing the animation.
+  const projectTiles = useCallback(
+    (dt: number, snapshot?: PieceRect[]): boolean => {
       const view = viewRef.current;
       const list = tilesRef.current;
       if (!view || list.length === 0) return false;
@@ -370,85 +440,154 @@ export function RingGallery({
       const amplitude = RELIEF * r * intro;
       const amounts = focusAmountsRef.current;
       const focused = focusedKeyRef.current;
-      const hovered = focused === null ? hoveredKeyRef.current : null;
+      // Keep the highlight while a hovered print travels into focus.
+      const highlighted = focused ?? hoveredKeyRef.current;
+      // Focus transfers between prints during a hop. Keep the backdrop dim
+      // through the midpoint, even when both pieces are halfway open.
       let dim = 0;
-      for (const value of amounts.values()) dim = Math.max(dim, value);
+      for (const value of amounts.values()) dim += value;
+      dim = Math.min(1, dim);
 
       const { width: vw, height: vh } = viewportSizeRef.current;
       const restLayoutScale = view.perspective / (view.perspective - r);
       const crestLift = amplitude * swell(seconds);
+      const project = createRingProjector(view, pose, crestLift);
+      // The nearest evenly spaced slot is also the work Enter will open.
+      const slot = (Math.PI * 2) / list.length;
+      const front = r * Math.cos(pose.yaw - Math.round(pose.yaw / slot) * slot);
+      const introOpacity = smoothstep((intro - 0.3) / 0.6);
       const p = projectedRef.current;
+      const layers = layersRef.current;
+      let layerCount = 0;
+      const swipe = swipeRef.current;
       let hoverSettling = false;
       let titleY = 0;
       let titleTile: RingTile | null = null;
 
       for (const tile of list) {
-        const el = elementsRef.current.get(tile.key);
-        if (!el) continue;
-
-        project(
-          Math.sin(tile.angle) * r,
-          -tile.crest * crestLift - r * 0.03,
-          Math.cos(tile.angle) * r,
-          pose,
-          view,
-          p,
-        );
-        const facing = (p.side / r + 1) / 2;
+        project(tile, p);
         const amount = amounts.get(tile.key) ?? 0;
 
-        const hoverTarget = tile.key === hovered ? 1 : 0;
+        const hoverTarget = tile.key === highlighted ? 1 : 0;
         let hover = hoverAmountsRef.current.get(tile.key) ?? 0;
-        if (hover !== hoverTarget) {
-          hover += (hoverTarget - hover) * Math.min(1, dt * 14);
-          if (Math.abs(hoverTarget - hover) < 0.002) hover = hoverTarget;
+        if (!snapshot && hover !== hoverTarget) {
+          hover += (hoverTarget - hover) * (1 - Math.exp(-dt * 30));
+          if (Math.abs(hoverTarget - hover) < 0.01) hover = hoverTarget;
           else hoverSettling = true;
           hoverAmountsRef.current.set(tile.key, hover);
         }
 
-        // Tiles stand on the ridge: anchored at their bottom edge.
-        const restWidth = tile.tileWidth * p.scale * (1 + HOVER_LIFT * hover);
-        const restCenterY = p.y - restWidth / tile.aspect / 2 - hover * 6;
+        // Enlarge about the print's center. Moving its lower edge up on hover
+        // puts a stationary pointer back outside, repeatedly retriggering it.
+        const baseWidth = tile.tileWidth * p.scale;
+        const restWidth = baseWidth * (1 + HOVER_LIFT * hover);
+        const restCenterY = p.y - baseWidth / tile.aspect / 2;
         const width = lerp(restWidth, tile.focusWidth, amount);
         const height = width / tile.aspect;
-        const centerX = lerp(p.x, vw / 2, amount);
-        const centerY = lerp(restCenterY, vh / 2 - (compactRef.current ? 8 : 18), amount);
+        const offset = swipe?.key === tile.key ? swipe : null;
+        const focusX = vw / 2 + (offset ? offset.x * offset.scale : 0);
+        const focusY = vh / 2 - (compactRef.current ? 8 : 18) + (offset ? offset.y * offset.scale : 0);
+        const centerX = lerp(p.x, focusX, amount);
+        const centerY = lerp(restCenterY, focusY, amount);
+
+        const restingOpacity =
+          depthOpacity(p.side / front, "ring", hover) * (1 - FOCUS_DIM * (dim - amount));
+        const opacity = lerp(restingOpacity, 1, amount) * introOpacity;
+        const tilt = tileTilt(p.along, r, amount);
+        const element = elementsRef.current.get(tile.key);
+        if (snapshot) {
+          // Reproduce the DOM's centered rotation and translation on stage.
+          const sin = Math.sin(tilt);
+          const cos = Math.cos(tilt);
+          const { tx, ty } = view;
+          const cross = -tx * ty * (1 - cos);
+          snapshot.push({
+            matrix: new Float32Array([
+              cos + ty * ty * (1 - cos), cross, -tx * sin, 0,
+              cross, cos + tx * tx * (1 - cos), -ty * sin, 0,
+              tx * sin, ty * sin, cos, 0,
+              centerX - vw / 2, centerY - vh / 2, 0, 1,
+            ]),
+            localWidth: width,
+            localHeight: height,
+            workId: tile.id,
+            key: tile.key,
+            cx: centerX,
+            cy: centerY,
+            width,
+            height,
+            opacity,
+            depth: p.depth,
+            radius: 1,
+            shadow: 1,
+            focused: tile.key === focused,
+            order: tile.index,
+            image: element?.image,
+          });
+          continue;
+        }
+        if (!element) continue;
+        const el = element.button;
 
         // Lay out at focus size while (un)focusing so the image stays sharp;
         // the transform only ever scales down.
         const layoutWidth =
           amount > 0 ? tile.focusWidth : tile.tileWidth * restLayoutScale * (1 + HOVER_LIFT);
-        if (appliedWidthRef.current.get(tile.key) !== layoutWidth) {
-          appliedWidthRef.current.set(tile.key, layoutWidth);
+        // Promote a distant thumbnail directly to its front-of-ring size.
+        // Leave the enlarged source in place when it recedes to avoid churn.
+        if (dim === 0 && width > tile.tileSizePx * 1.15 && element.image) {
+          const sizes = `${Math.ceil(layoutWidth)}px`;
+          if (element.image.sizes !== sizes) element.image.sizes = sizes;
+        }
+        if (element.width !== layoutWidth) {
+          element.width = layoutWidth;
           el.style.width = `${layoutWidth}px`;
           el.style.height = `${layoutWidth / tile.aspect}px`;
         }
 
-        const restingOpacity =
-          (0.28 + 0.72 * smoothstep(facing * 1.15)) * (1 - FOCUS_DIM * (dim - amount));
-        const opacity = lerp(restingOpacity, 1, amount) * smoothstep((intro - 0.3) / 0.6);
-        el.style.transform = `translate3d(${(centerX - width / 2).toFixed(2)}px, ${(centerY - height / 2).toFixed(2)}px, 0) scale(${(width / layoutWidth).toFixed(4)})`;
-        el.style.opacity = opacity.toFixed(3);
-
-        // Nearer pieces stack over farther ones; the open piece over all.
-        const layer =
-          amount > 0 ? 5000 : Math.max(0, Math.min(800, Math.round((p.depth / r + 2) * 150)));
-        if (appliedLayerRef.current.get(tile.key) !== layer) {
-          appliedLayerRef.current.set(tile.key, layer);
-          el.style.zIndex = String(layer);
+        el.style.transform = `translate3d(${(centerX - layoutWidth / 2).toFixed(2)}px, ${(centerY - layoutWidth / tile.aspect / 2).toFixed(2)}px, 0) rotate3d(${-view.ty}, ${view.tx}, 0, ${tilt.toFixed(4)}rad) scale(${(width / layoutWidth).toFixed(4)})`;
+        const roundedOpacity = Math.round(opacity * 1000) / 1000;
+        if (element.opacity !== roundedOpacity) {
+          element.opacity = roundedOpacity;
+          el.style.opacity = String(roundedOpacity);
         }
 
+        // The selected work stays above any outgoing work, including rapid
+        // hops. All unfocused depths are within two radii of the origin.
+        element.depth = tile.key === focused ? Infinity : amount > 0 ? (2 + amount) * r : p.depth;
+        layers[layerCount++] = element;
+
+        const visible =
+          centerX + width / 2 > 0 && centerX - width / 2 < vw &&
+          centerY + height / 2 > 0 && centerY - height / 2 < vh;
         const interactive =
-          focused === null ? opacity > 0.3 && intro > 0.85 : tile.key === focused;
-        if (appliedInteractiveRef.current.get(tile.key) !== interactive) {
-          appliedInteractiveRef.current.set(tile.key, interactive);
+          focused === null ? visible && opacity > 0.3 && intro > 0.85 : tile.key === focused;
+        if (element.interactive !== interactive) {
+          element.interactive = interactive;
           el.style.pointerEvents = interactive ? "auto" : "none";
-          el.tabIndex = interactive ? 0 : -1;
         }
+        // A turned print may be entirely clipped even when its unrotated
+        // edge intersects the screen. Keep partial prints clickable.
+        const centered = centerX > 0 && centerX < vw && centerY > 0 && centerY < vh;
+        const tabIndex = interactive && (centered || tile.key === focused) ? 0 : -1;
+        if (el.tabIndex !== tabIndex) el.tabIndex = tabIndex;
 
         if (tile.key === focused) {
           titleTile = tile;
           titleY = centerY + height / 2 + 22;
+        }
+      }
+
+      if (snapshot) return false;
+      // Only a change of order needs a new z-index. Zoom moves every print
+      // by the same depth, and most frames of a turn change no ranks.
+      layers.length = layerCount;
+      layers.sort((a, b) => a.depth - b.depth);
+      for (let i = 0; i < layerCount; i++) {
+        const element = layers[i]!;
+        if (element.layer !== i) {
+          element.layer = i;
+          element.button.style.zIndex = String(i);
         }
       }
 
@@ -469,70 +608,14 @@ export function RingGallery({
   );
 
   const computePieceRects = useCallback((): PieceRect[] => {
-    const view = viewRef.current;
-    const list = tilesRef.current;
-    const { width: vw, height: vh } = viewportSizeRef.current;
-    if (!view || list.length === 0 || vw < 20) return [];
-
-    const r = view.radius;
-    const intro = easeOutCubic(introRef.current);
-    const pose = {
-      ...poseRef.current,
-      yaw: poseRef.current.yaw - (1 - intro) * INTRO_SPIN,
-    };
-    const amplitude = RELIEF * r * intro;
-    const crestLift = amplitude * swell(clockRef.current);
-    const amounts = focusAmountsRef.current;
-    const focused = focusedKeyRef.current;
-    const hovered = focused === null ? hoveredKeyRef.current : null;
-    let dim = 0;
-    for (const value of amounts.values()) dim = Math.max(dim, value);
-
-    const p: Projected = { x: 0, y: 0, side: 0, depth: 0, scale: 1 };
+    // The stage requests targets each frame. Its hidden ring only changes
+    // when the camera moves, the viewport resizes or a tile is registered.
+    if (targetsRef.current) return targetsRef.current;
     const out: PieceRect[] = [];
-
-    for (const tile of list) {
-      project(
-        Math.sin(tile.angle) * r,
-        -tile.crest * crestLift - r * 0.03,
-        Math.cos(tile.angle) * r,
-        pose,
-        view,
-        p,
-      );
-      const facing = (p.side / r + 1) / 2;
-      const amount = amounts.get(tile.key) ?? 0;
-      const hover = tile.key === hovered ? hoverAmountsRef.current.get(tile.key) ?? 0 : 0;
-
-      const restWidth = tile.tileWidth * p.scale * (1 + HOVER_LIFT * hover);
-      const restCenterY = p.y - restWidth / tile.aspect / 2 - hover * 6;
-      const width = lerp(restWidth, tile.focusWidth, amount);
-      const height = width / tile.aspect;
-      const cx = lerp(p.x, vw / 2, amount);
-      const cy = lerp(restCenterY, vh / 2 - (compactRef.current ? 8 : 18), amount);
-
-      const restingOpacity =
-        (0.28 + 0.72 * smoothstep(facing * 1.15)) * (1 - FOCUS_DIM * (dim - amount));
-      const opacity = lerp(restingOpacity, 1, amount) * smoothstep((intro - 0.3) / 0.6);
-
-      out.push({
-        workId: tile.id,
-        key: tile.key,
-        cx,
-        cy,
-        width,
-        height,
-        opacity,
-        depth: p.depth,
-        radius: 1,
-        shadow: 1,
-        focused: tile.key === focused,
-        order: tile.index,
-        image: imagesRef.current.get(tile.key),
-      });
-    }
+    projectTiles(0, out);
+    if (transitionActiveRef.current) targetsRef.current = out;
     return out;
-  }, []);
+  }, [projectTiles]);
 
   useImperativeHandle(
     handleRef,
@@ -541,22 +624,19 @@ export function RingGallery({
       getTargets: computePieceRects,
       setTransitionActive(active: boolean) {
         transitionActiveRef.current = active;
+        if (!active) targetsRef.current = null;
         setTransitionActiveState(active);
         if (viewportRef.current) {
           viewportRef.current.classList.toggle("is-transition-hidden", active);
         }
-        if (!active) {
-          paint(0);
-          dirtyRef.current = true;
-        }
       },
       onTransitionComplete() {
         lastInteractionRef.current = performance.now();
-        paint(0);
-        dirtyRef.current = true;
+        projectTiles(0);
+        requestFrameRef.current();
       },
     }),
-    [computePieceRects, paint],
+    [computePieceRects, projectTiles],
   );
 
   // Measure when standalone; when GalleryApp provides `viewport`, skip duplicate observer.
@@ -580,8 +660,11 @@ export function RingGallery({
     const query = window.matchMedia("(prefers-reduced-motion: reduce)");
     const sync = () => {
       reducedMotionRef.current = query.matches;
-      if (query.matches) introRef.current = 1;
-      dirtyRef.current = true;
+      if (query.matches) {
+        introRef.current = 1;
+        velocityRef.current = { yaw: 0, pitch: 0 };
+      }
+      requestFrameRef.current();
     };
     sync();
     query.addEventListener("change", sync);
@@ -590,35 +673,47 @@ export function RingGallery({
 
   // One loop drives intro, tweens, inertia, idle drift, the swell, and painting.
   useEffect(() => {
-    let raf = 0;
+    let raf: number | null = null;
+    let driftTimer: number | null = null;
     let last = performance.now();
     lastInteractionRef.current = last;
 
     const frame = (now: number) => {
+      raf = null;
+      targetsRef.current = null;
+      if (!viewRef.current || !tilesRef.current.length) return;
       const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
       last = now;
       const reduced = reducedMotionRef.current;
-      let dirty = dirtyRef.current;
-      dirtyRef.current = false;
+      const hidden = transitionActiveRef.current;
+      const canDrift = !reduced && !hidden && !pausedRef.current &&
+        !focusedKeyRef.current && !hoveredKeyRef.current && !dragRef.current && !pinchRef.current;
+      const idleFor = now - lastInteractionRef.current;
+      const drifting = canDrift && idleFor >= AUTO_SPIN_DELAY;
+      if (drifting) clockRef.current += dt;
 
-      // The pieces bob on a slow swell, so it repaints every frame unless motion is reduced.
-      if (!reduced && viewRef.current && !transitionActiveRef.current) {
-        clockRef.current += dt;
-        dirty = true;
+      const swipe = swipeRef.current;
+      if (swipe && !dragRef.current?.moved) {
+        // Critically damped return, independent of the frame rate.
+        swipe.release ??= now;
+        const t = (now - swipe.release) * 0.028;
+        swipe.scale = (1 + t) * Math.exp(-t);
+        if (reduced || swipe.scale < 0.001) swipeRef.current = null;
       }
 
-      if (tilesRef.current.length > 0 && introRef.current < 1) {
+      if (introRef.current < 1) {
         introRef.current = reduced ? 1 : Math.min(1, introRef.current + dt / INTRO_SECONDS);
-        dirty = true;
       }
 
       const tween = tweenRef.current;
       const pose = poseRef.current;
       if (tween) {
-        const t = Math.min(1, (now - tween.start) / tween.duration);
-        const eased = easeInOutCubic(t);
+        const t = reduced ? 1 : Math.max(0, Math.min(1, (now - tween.start) / tween.duration));
+        const turning = !tween.toKey && tween.fromAmounts.size === 0;
+        const eased = turning ? easeOutCubic(t) : easeCameraMove(t);
         poseRef.current = {
-          yaw: lerpAngle(tween.from.yaw, tween.to.yaw, eased),
+          // Repeated key presses can queue more than half a turn. Preserve its direction.
+          yaw: (turning ? lerp : lerpAngle)(tween.from.yaw, tween.to.yaw, eased),
           pitch: lerp(tween.from.pitch, tween.to.pitch, eased),
           dolly: lerp(tween.from.dolly, tween.to.dolly, eased),
         };
@@ -637,8 +732,7 @@ export function RingGallery({
           if (tween.toKey) amounts.set(tween.toKey, 1);
           dollyTargetRef.current = poseRef.current.dolly;
         }
-        dirty = true;
-      } else if (!dragRef.current && !pinchRef.current && !transitionActiveRef.current) {
+      } else if (!dragRef.current && !pinchRef.current && !hidden) {
         const velocity = velocityRef.current;
         const speed = Math.hypot(velocity.yaw, velocity.pitch);
         let next = pose;
@@ -651,44 +745,57 @@ export function RingGallery({
             yaw: next.yaw + velocity.yaw * dt,
             pitch: next.pitch + velocity.pitch * dt,
           };
-        } else if (
-          !reduced &&
-          focusedKeyRef.current === null &&
-          hoveredKeyRef.current === null
-        ) {
-          const idleFor = now - lastInteractionRef.current;
-          if (idleFor > AUTO_SPIN_DELAY) {
-            const ramp = Math.min(1, (idleFor - AUTO_SPIN_DELAY) / AUTO_SPIN_RAMP);
-            next = {
-              ...next,
-              yaw: next.yaw + AUTO_SPIN_SPEED * ramp * dt,
-              pitch:
-                next.pitch +
-                (restPitchRef.current - next.pitch) * Math.min(1, dt * 0.5) * ramp,
-            };
-          }
+        } else if (drifting) {
+          const ramp = Math.min(1, (idleFor - AUTO_SPIN_DELAY) / AUTO_SPIN_RAMP);
+          next = {
+            ...next,
+            yaw: next.yaw + AUTO_SPIN_SPEED * ramp * dt,
+            pitch:
+              next.pitch +
+              (restPitchRef.current - next.pitch) * Math.min(1, dt * 0.5) * ramp,
+          };
         }
         const dollyGap = dollyTargetRef.current - next.dolly;
         if (Math.abs(dollyGap) > 0.1) {
           next = { ...next, dolly: next.dolly + dollyGap * (reduced ? 1 : Math.min(1, dt * 12)) };
         }
-        if (next !== pose) {
-          setPose(next);
-          dirty = true;
-        }
+        if (next !== pose) setPose(next);
       }
 
-      if (dirty && paint(dt)) dirtyRef.current = true;
-      raf = requestAnimationFrame(frame);
+      // The stage draws hidden tiles. A settled detail or reduced-motion
+      // overview sleeps until an interaction, resize, or transition wakes it.
+      const settling = !hidden && projectTiles(reduced ? 1 : dt);
+      if (settling || drifting || tweenRef.current || introRef.current < 1 || swipeRef.current?.release != null) {
+        requestFrameRef.current();
+      } else if (canDrift && raf === null) {
+        // A single wakeup replaces the frames spent waiting for auto-spin.
+        driftTimer = window.setTimeout(() => {
+          driftTimer = null;
+          requestFrameRef.current();
+        }, AUTO_SPIN_DELAY - idleFor);
+      }
     };
 
-    raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
-  }, [paint, setPose]);
+    requestFrameRef.current = () => {
+      if (driftTimer !== null) {
+        window.clearTimeout(driftTimer);
+        driftTimer = null;
+      }
+      if (raf === null) raf = requestAnimationFrame(frame);
+    };
+    requestFrameRef.current();
+    return () => {
+      if (raf !== null) cancelAnimationFrame(raf);
+      if (driftTimer !== null) window.clearTimeout(driftTimer);
+      requestFrameRef.current = () => {};
+    };
+  }, [projectTiles, setPose]);
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented || isTypingTarget(event.target)) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
+    if (document.querySelector("dialog[open]")) return;
+    if (event.key === "Enter" || event.key === " ") suppressClickRef.current = false;
 
     if (event.key === "Escape") {
       unfocus();
@@ -713,6 +820,9 @@ export function RingGallery({
 
     if (direction) {
       event.preventDefault();
+      if (viewportRef.current?.contains(document.activeElement)) {
+        viewportRef.current.focus({ preventScroll: true });
+      }
       // One slot per press, so the arrows walk the ring piece by piece.
       const slot = (Math.PI * 2) / Math.max(1, tilesRef.current.length);
       if (direction === "left") turnBy(slot, 0);
@@ -724,10 +834,10 @@ export function RingGallery({
 
     if (
       (event.key === "Enter" || event.key === " ") &&
-      document.activeElement === viewportRef.current
+      (document.activeElement === viewportRef.current || document.activeElement === document.body)
     ) {
       event.preventDefault();
-      const tile = frontTile(tilesRef.current, poseRef.current.yaw);
+      const tile = frontTile(tilesRef.current, tweenRef.current?.to.yaw ?? poseRef.current.yaw);
       if (tile) focusTile(tile.key);
     }
   });
@@ -746,31 +856,39 @@ export function RingGallery({
       event.preventDefault();
       setHintVisible(false);
       markInteraction();
+      velocityRef.current = { yaw: 0, pitch: 0 };
       const absX = Math.abs(event.deltaX);
       const absY = Math.abs(event.deltaY);
       const r = viewRef.current?.radius ?? 1;
+      const now = performance.now();
+      const exit = wheelExitRef.current;
 
       if (focusedKeyRef.current) {
         if (absX > absY && absX > 12) {
-          const now = performance.now();
           if (now - wheelNavAtRef.current < 420) return;
           wheelNavAtRef.current = now;
           hop(event.deltaX > 0 ? "right" : "left");
           return;
         }
         // Scrolling "out" past a small threshold backs out of focus.
-        const now = performance.now();
-        const exit = wheelExitRef.current;
         if (now - exit.at > 220) exit.total = 0;
         exit.at = now;
-        exit.total += event.deltaY * (event.ctrlKey ? 3 : 1);
+        exit.total = Math.max(0, exit.total + event.deltaY * (event.ctrlKey ? 3 : 1));
         if (exit.total > WHEEL_EXIT) {
           exit.total = 0;
+          exit.closing = true;
           unfocus();
         }
         return;
       }
 
+      // The inertial tail of the same scroll must not snap the closing work
+      // back to a thumbnail or zoom the overview out underneath it.
+      if (exit.closing && now - exit.at < 180 && event.deltaY >= 0 && absX <= Math.max(12, absY)) {
+        exit.at = now;
+        return;
+      }
+      exit.closing = false;
       stopTween();
       if (absX > absY) {
         setPose({ ...poseRef.current, yaw: poseRef.current.yaw - event.deltaX / (r * 1.4) });
@@ -778,7 +896,7 @@ export function RingGallery({
       }
       const zoom = event.deltaY * (event.ctrlKey ? 2.4 : 0.6);
       dollyTargetRef.current = clampDolly(dollyTargetRef.current - zoom, r);
-      dirtyRef.current = true;
+      requestFrameRef.current();
     };
 
     el.addEventListener("wheel", handleWheel, { passive: false });
@@ -792,10 +910,13 @@ export function RingGallery({
     markInteraction();
 
     if (pointers.size === 2) {
+      requestFrameRef.current();
+      velocityRef.current = { yaw: 0, pitch: 0 };
+      if (!focusedKeyRef.current) stopTween();
       const [a, b] = [...pointers.values()];
       pinchRef.current = {
         distance: Math.hypot(a!.x - b!.x, a!.y - b!.y),
-        dolly: dollyTargetRef.current,
+        dolly: poseRef.current.dolly,
       };
       dragRef.current = null;
       suppressClickRef.current = true;
@@ -813,7 +934,7 @@ export function RingGallery({
       startY: event.clientY,
       lastX: event.clientX,
       lastY: event.clientY,
-      lastT: performance.now(),
+      lastT: event.timeStamp,
       moved: false,
       base: { ...poseRef.current },
     };
@@ -839,14 +960,18 @@ export function RingGallery({
         }
         return;
       }
-      dollyTargetRef.current = clampDolly(pinch.dolly + delta * 0.8, r);
-      dirtyRef.current = true;
+      // The inertia loop pauses while pinching. Track both fingers directly
+      // instead of waiting for release to apply the entire zoom at once.
+      if (tweenRef.current) return;
+      const dolly = clampDolly(pinch.dolly + delta * 0.8, r);
+      dollyTargetRef.current = dolly;
+      setPose({ ...poseRef.current, dolly });
       return;
     }
 
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-    const now = performance.now();
+    const now = event.timeStamp;
     const totalX = event.clientX - drag.startX;
     const totalY = event.clientY - drag.startY;
 
@@ -864,7 +989,16 @@ export function RingGallery({
 
     markInteraction();
     if (focusedKeyRef.current) {
-      // Rubber-band: the ring leans with the finger, then hops or settles.
+      // Follow both axes of the finger with increasing resistance. Keep the
+      // offset on this print when a swipe brings its neighbor into focus.
+      const resistance = 0.65 / (1 + Math.hypot(totalX, totalY) / 140);
+      swipeRef.current = {
+        key: focusedKeyRef.current,
+        x: totalX * resistance,
+        y: totalY * resistance,
+        release: null,
+        scale: 1,
+      };
       setPose({
         ...drag.base,
         yaw: drag.base.yaw + totalX * FOCUS_DRAG_SENSITIVITY,
@@ -874,12 +1008,13 @@ export function RingGallery({
       const dy = event.clientY - drag.lastY;
       const seconds = Math.max(0.008, (now - drag.lastT) / 1000);
       const current = poseRef.current;
-      // The front of the ring follows the finger.
-      const yawDelta = dx / (r * 1.4);
-      const pitchDelta = dy * PITCH_SENSITIVITY;
+      // Resolve the drag along and across the ring, including its portrait roll.
+      const { tx, ty } = viewRef.current!;
+      const yawDelta = (dx * tx + dy * ty) / (r * 1.4);
+      const pitchDelta = (dy * tx - dx * ty) * PITCH_SENSITIVITY;
       const velocity = velocityRef.current;
-      velocity.yaw = lerp(velocity.yaw, yawDelta / seconds, 0.6);
-      velocity.pitch = lerp(velocity.pitch, pitchDelta / seconds, 0.6);
+      velocity.yaw = clamp(lerp(velocity.yaw, yawDelta / seconds, 0.6), -3.5, 3.5);
+      velocity.pitch = clamp(lerp(velocity.pitch, pitchDelta / seconds, 0.6), -1.6, 1.6);
       setPose({
         yaw: current.yaw + yawDelta,
         pitch: current.pitch + pitchDelta,
@@ -894,6 +1029,7 @@ export function RingGallery({
   const endPointer = (event: React.PointerEvent<HTMLDivElement>) => {
     const pointers = pointersRef.current;
     if (!pointers.delete(event.pointerId)) return;
+    requestFrameRef.current();
 
     if (pinchRef.current) {
       if (pointers.size < 2) pinchRef.current = null;
@@ -912,6 +1048,11 @@ export function RingGallery({
     }
 
     const focused = focusedKeyRef.current;
+    if (event.type === "pointercancel") {
+      velocityRef.current = { yaw: 0, pitch: 0 };
+      if (focused) focusTile(focused);
+      return;
+    }
     if (focused) {
       const direction = directionFromDelta(
         event.clientX - drag.startX,
@@ -924,8 +1065,10 @@ export function RingGallery({
     }
 
     // A pause before release means the fling has already stopped.
-    if (performance.now() - drag.lastT > 90) {
+    if (reducedMotionRef.current || event.timeStamp - drag.lastT > 90) {
       velocityRef.current = { yaw: 0, pitch: 0 };
+    } else {
+      requestFrameRef.current();
     }
   };
 
@@ -953,25 +1096,21 @@ export function RingGallery({
     hoveredKeyRef.current = key;
     setHoveredKey(key);
     if (key) lastInteractionRef.current = performance.now();
-    dirtyRef.current = true;
+    requestFrameRef.current();
   }, []);
 
   const register = useCallback((key: string, el: HTMLButtonElement | null) => {
-    const image = el?.querySelector<HTMLImageElement>("img.canvas-work-image");
     if (el) {
-      elementsRef.current.set(key, el);
+      elementsRef.current.set(key, {
+        button: el,
+        depth: 0,
+        image: el.querySelector<HTMLImageElement>("img.canvas-work-image") ?? undefined,
+      });
     } else {
       elementsRef.current.delete(key);
     }
-    if (image) {
-      imagesRef.current.set(key, image);
-    } else {
-      imagesRef.current.delete(key);
-    }
-    appliedWidthRef.current.delete(key);
-    appliedInteractiveRef.current.delete(key);
-    appliedLayerRef.current.delete(key);
-    dirtyRef.current = true;
+    targetsRef.current = null;
+    requestFrameRef.current();
   }, []);
 
   const focusedTile = focusedKey
@@ -981,10 +1120,6 @@ export function RingGallery({
     !focusedTile && hoveredKey
       ? tiles.find((tile) => tile.key === hoveredKey) ?? null
       : null;
-  const catalogIndex = focusedTile
-    ? works.findIndex((work) => work.id === focusedTile.id)
-    : -1;
-
   return (
     <>
       <div
@@ -998,6 +1133,7 @@ export function RingGallery({
         tabIndex={0}
         role="application"
         aria-roledescription="3D gallery"
+        style={{ perspective: ORB_PERSPECTIVE }}
         aria-label="Art ring"
         aria-describedby="ring-instructions"
       >
@@ -1020,97 +1156,15 @@ export function RingGallery({
         ))}
       </div>
 
-      <div
-        ref={titleRef}
-        className="orb-title"
-        style={{ fontSize: compact ? 14 : 15 }}
-        aria-hidden="true"
-      >
-        {focusedTile ? (
-          <>
-            <span className="canvas-work-name-title">{focusedTile.title}</span>
-            <span className="canvas-work-name-year">{focusedTile.year}</span>
-          </>
-        ) : null}
-      </div>
-
-      <p className="sr-only" aria-live="polite">
-        {focusedTile
-          ? `${focusedTile.title}, ${focusedTile.year}. ${catalogIndex + 1} of ${works.length}.`
-          : ""}
-      </p>
-
-      {transitionActive ? null : hoveredTile ? (
-        <p key={hoveredTile.key} className="canvas-hint orb-hover-label" aria-hidden="true">
-          {hoveredTile.title}
-          <span className="orb-hover-year">{hoveredTile.year}</span>
-        </p>
-      ) : hintVisible && !focusedTile ? (
-        <p className="canvas-hint">
-          {compact
-            ? "Drag to turn · tap a piece"
-            : "Drag to turn · scroll to zoom · click a piece"}
-        </p>
-      ) : null}
-
-      {focusedTile ? (
-        <>
-          <div
-            className={`canvas-caption${focusedTile.note ? "" : " canvas-caption-meta-only"}`}
-          >
-            {focusedTile.note ? (
-              <p className="canvas-caption-note">{focusedTile.note}</p>
-            ) : null}
-            <div className="canvas-caption-meta">
-              <span className="canvas-caption-index">
-                {String(catalogIndex + 1).padStart(2, "0")} /{" "}
-                {String(works.length).padStart(2, "0")}
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            className="orb-close"
-            aria-label="Back to the ring"
-            aria-keyshortcuts="Escape"
-            onClick={(event) => {
-              event.stopPropagation();
-              unfocus();
-            }}
-          >
-            <span aria-hidden="true">← Ring</span>
-            <kbd className="orb-close-key" aria-hidden="true">
-              Esc
-            </kbd>
-          </button>
-
-          <div className="canvas-focus-nav">
-            <button
-              type="button"
-              className="canvas-nav-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                hop("left");
-              }}
-              aria-label="Previous work"
-            >
-              ‹
-            </button>
-            <button
-              type="button"
-              className="canvas-nav-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                hop("right");
-              }}
-              aria-label="Next work"
-            >
-              ›
-            </button>
-          </div>
-        </>
-      ) : null}
+      <GalleryCaption
+        titleRef={titleRef}
+        view="ring"
+        focused={focusedTile}
+        hovered={transitionActive ? null : hoveredTile}
+        showHint={!transitionActive && hintVisible}
+        onClose={unfocus}
+        onNavigate={hop}
+      />
     </>
   );
 }

@@ -13,6 +13,9 @@ export type RingTile = Work & {
   /** Position in ring order (left → right across the front). */
   index: number;
   angle: number;
+  /** Fixed position around the rim, before camera rotation. */
+  x: number;
+  z: number;
   /** Ridge height under the tile, 0…1 of the relief amplitude. */
   crest: number;
   /** Resting width (pre-perspective). */
@@ -20,7 +23,7 @@ export type RingTile = Work & {
   /** On-screen width when open. */
   focusWidth: number;
   aspect: number;
-  /** Largest on-screen CSS width at rest — for image `sizes`. */
+  /** Initial on-screen CSS width for image `sizes`. */
   tileSizePx: number;
   /** On-screen CSS width when open — for image `sizes`. */
   focusSizePx: number;
@@ -35,33 +38,45 @@ export type RingView = {
   /** Screen position of the ring's center. */
   cx: number;
   cy: number;
+  /** Unit tangent to the front of the ring, in screen coordinates. */
+  tx: number;
+  ty: number;
 };
 
+export const INITIAL_YAW = -0.52;
 export const PITCH_MIN = 0.06;
 export const PITCH_MAX = 0.9;
 /** Relief amplitude as a share of the ring radius. */
-export const RELIEF = 0.3;
+export const RELIEF = 0.14;
 
 const MIN_SLOTS = 16;
 
-export function ringRadius(viewportWidth: number, viewportHeight: number): number {
-  // On phones the ring runs past the edges so the front pieces stay legible.
-  if (viewportWidth < 640) return Math.min(380, viewportWidth * 0.66);
-  return Math.min(620, viewportWidth * 0.36, viewportHeight * 0.66);
+function portrait(width: number, height: number) {
+  return height > width * 1.15;
 }
 
-export function restPitch(viewportWidth: number, viewportHeight: number): number {
-  // Portrait screens look down more steeply to use their height.
-  return viewportHeight > viewportWidth ? 0.44 : 0.26;
+export function ringRadius(width: number, height: number): number {
+  return portrait(width, height)
+    ? Math.min(height * 0.305, width * 0.65)
+    : Math.min(800, width * 0.37, height * 0.62);
 }
 
-export function ringView(viewportWidth: number, viewportHeight: number): RingView {
-  const radius = ringRadius(viewportWidth, viewportHeight);
+export function restPitch(width: number, height: number): number {
+  if (portrait(width, height)) return Math.max(0.35, 0.8 * width / height);
+  return Math.max(0.415, 0.62 * height / width);
+}
+
+export function ringView(width: number, height: number): RingView {
+  const radius = ringRadius(width, height);
+  // Roll the ring on tall screens so the whole collection stays within reach.
+  const roll = portrait(width, height) ? -1.32 : 0;
   return {
     radius,
-    perspective: radius * 2.6,
-    cx: viewportWidth / 2,
-    cy: viewportHeight * (viewportHeight > viewportWidth ? 0.45 : 0.56),
+    perspective: radius * 2.35,
+    cx: width / 2,
+    cy: height / 2 + radius * (roll ? 0.13 : 0.06),
+    tx: Math.cos(roll),
+    ty: Math.sin(roll),
   };
 }
 
@@ -110,8 +125,7 @@ export function placeOnRing(
   const view = ringView(viewportWidth, viewportHeight);
   const compact = viewportWidth < 640;
   const spacing = (Math.PI * 2 * view.radius) / count;
-  const box = Math.min(spacing * (compact ? 0.7 : 0.52), view.radius * 0.16);
-  const frontScale = view.perspective / (view.perspective - view.radius);
+  const box = Math.min(spacing * (view.ty ? 0.8 : 0.845), view.radius * 0.246);
   const maxW = viewportWidth * (compact ? 0.84 : 0.6);
   const maxH = viewportHeight * (compact ? 0.56 : 0.62);
 
@@ -119,19 +133,25 @@ export function placeOnRing(
     const work = catalog[index % catalog.length]!;
     const angle = (index / count) * Math.PI * 2;
     const aspect = work.width / work.height;
-    const tileWidth = aspect >= 1 ? box : box * aspect;
+    const tileWidth = aspect >= 1 ? box : box * aspect ** 0.75;
     const focusWidth = Math.min(maxW, maxH * aspect);
+    // Start the far side at its own resolution. The live view upgrades a
+    // print once as it approaches the front, without resizing on every turn.
+    const depth = view.radius * Math.cos(angle + INITIAL_YAW);
+    const scale = view.perspective / (view.perspective - depth);
     return {
       ...work,
       key: `${work.id}~${Math.floor(index / catalog.length)}`,
       index,
       angle,
+      x: Math.sin(angle) * view.radius,
+      z: Math.cos(angle) * view.radius,
       crest: relief(angle),
       tileWidth,
       focusWidth,
       aspect,
       // Round up to steps so a resize doesn't re-pick images for tiny changes.
-      tileSizePx: Math.ceil((tileWidth * frontScale * 1.1) / 16) * 16,
+      tileSizePx: Math.ceil((tileWidth * scale) / 8) * 8,
       focusSizePx: Math.ceil(focusWidth / 32) * 32,
     };
   });
@@ -147,35 +167,33 @@ export type Projected = {
   y: number;
   /** Depth after yaw only: negative is the far half of the ring. */
   side: number;
+  along: number;
   /** Depth toward the camera after pitch and dolly. */
   depth: number;
   scale: number;
 };
 
-/** Project a world point to the screen. Writes into `out` to stay allocation-free. */
-export function project(
-  x: number,
-  y: number,
-  z: number,
-  pose: RingPose,
-  view: RingView,
-  out: Projected,
-): Projected {
+/** Compute camera rotation once per frame, then project each tile in place. */
+export function createRingProjector(view: RingView, pose: RingPose, crestLift: number) {
   const cosY = Math.cos(pose.yaw);
   const sinY = Math.sin(pose.yaw);
-  const x1 = x * cosY + z * sinY;
-  const z1 = z * cosY - x * sinY;
   const cosP = Math.cos(pose.pitch);
   const sinP = Math.sin(pose.pitch);
-  const y2 = y * cosP + z1 * sinP;
-  const z2 = z1 * cosP - y * sinP + pose.dolly;
-  const scale = view.perspective / Math.max(40, view.perspective - z2);
-  out.x = view.cx + x1 * scale;
-  out.y = view.cy + y2 * scale;
-  out.side = z1;
-  out.depth = z2;
-  out.scale = scale;
-  return out;
+
+  return (tile: RingTile, out: Projected) => {
+    const y = -tile.crest * crestLift - view.radius * 0.03;
+    const x1 = tile.x * cosY + tile.z * sinY;
+    const z1 = tile.z * cosY - tile.x * sinY;
+    const y2 = y * cosP + z1 * sinP;
+    const z2 = z1 * cosP - y * sinP + pose.dolly;
+    const scale = view.perspective / Math.max(40, view.perspective - z2);
+    out.along = x1 * scale;
+    out.x = view.cx + (x1 * view.tx - y2 * view.ty) * scale;
+    out.y = view.cy + (x1 * view.ty + y2 * view.tx) * scale;
+    out.side = z1;
+    out.depth = z2;
+    out.scale = scale;
+  };
 }
 
 /** The tile nearest the front — the natural target for Enter. */

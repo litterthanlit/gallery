@@ -1,25 +1,20 @@
 "use client";
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { usePathname, useSearchParams } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import { FieldGallery } from "@/components/FieldGallery";
 import { GalleryHeader, type GalleryView } from "@/components/GalleryHeader";
 import { OrbGallery } from "@/components/OrbGallery";
 import { RingGallery } from "@/components/RingGallery";
 import { TransitionStage, type TransitionStageHandle } from "@/components/TransitionStage";
+import { GalleryTools } from "@/components/GalleryTools";
+import { ActiveVideoRef } from "@/components/WorkImage";
 import { works } from "@/data/works";
-import { withBase } from "@/lib/basePath";
 import type { GalleryViewHandle, PieceRect, Viewport } from "@/lib/transitionTypes";
 
 type GalleryAppProps = {
   view: GalleryView;
 };
-
-// History API calls need withBase; pathname already omits it.
-function urlFor(pathname: string, params: URLSearchParams): string {
-  const query = params.toString();
-  return query ? `${pathname}?${query}` : pathname;
-}
 
 function viewFromSearch(search: string): GalleryView {
   const value = new URLSearchParams(search).get("view");
@@ -33,7 +28,9 @@ function viewFromSearch(search: string): GalleryView {
  * state without dropping frames.
  */
 export function GalleryApp({ view }: GalleryAppProps) {
-  const pathname = usePathname();
+  const [video, setVideo] = useState<HTMLVideoElement | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [indexOpen, setIndexOpen] = useState(false);
   const searchParams = useSearchParams();
 
   const [activeView, setActiveView] = useState<GalleryView>(view);
@@ -53,10 +50,6 @@ export function GalleryApp({ view }: GalleryAppProps) {
     ? workParam
     : null;
 
-  // True while the open piece sits on a history entry we pushed, so closing
-  // it can step Back instead of leaving a dead entry behind.
-  const pushedRef = useRef(false);
-
   // Measure once at the shell so incoming views already know the viewport on frame 0.
   useEffect(() => {
     const el = shellRef.current;
@@ -75,23 +68,24 @@ export function GalleryApp({ view }: GalleryAppProps) {
     return () => observer.disconnect();
   }, []);
 
+  const switchView = useCallback((next: GalleryView) => {
+    if (next === activeView) return;
+    const sources =
+      stageRef.current?.captureSnapshot() ??
+      viewHandleRef.current?.captureSnapshot() ??
+      [];
+    pendingMorphRef.current = { sources, fromView: activeView };
+    setActiveView(next);
+  }, [activeView]);
+
   useEffect(() => {
     const onPopState = () => {
-      pushedRef.current = false;
-      const next = viewFromSearch(window.location.search);
-      setActiveView((current) => {
-        if (current === next) return current;
-        const sources =
-          stageRef.current?.captureSnapshot() ??
-          viewHandleRef.current?.captureSnapshot() ??
-          [];
-        pendingMorphRef.current = { sources, fromView: current };
-        return next;
-      });
+      setIndexOpen(false);
+      switchView(viewFromSearch(window.location.search));
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
-  }, []);
+  }, [switchView]);
 
   // Keep the tab title on the open piece while browsing (the server sets it
   // for the first load via generateMetadata).
@@ -110,6 +104,7 @@ export function GalleryApp({ view }: GalleryAppProps) {
     if (!stage || !handle) return;
 
     if (!hasEnteredRef.current) {
+      pendingMorphRef.current = null;
       hasEnteredRef.current = true;
       stage.startEntry(activeView, handle, viewport);
       return;
@@ -122,17 +117,26 @@ export function GalleryApp({ view }: GalleryAppProps) {
     }
   }, [activeView, viewport]);
 
-  // A hand always wins: interacting with the canvas during entry/morph smoothly
-  // accelerates settling instead of blocking the user.
+  // Hand the first gesture or navigation key to the live view during capture,
+  // before the gallery handles the same event. View switches still redirect
+  // from the current animation frame.
   useEffect(() => {
     const shell = shellRef.current;
     if (!shell) return;
     const onInteract = (event: Event) => {
       const stage = stageRef.current;
       if (!stage?.isActive()) return;
-      const target = event.target as HTMLElement | null;
-      if (target?.closest(".canvas-header")) return;
-      stage.nudgeComplete();
+      const target = event.target instanceof Element ? event.target : null;
+      if (event instanceof KeyboardEvent) {
+        if (event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+        if (target?.closest("dialog, input, textarea, select, [contenteditable]")) return;
+        const navigate = event.key.startsWith("Arrow") || event.key === "Escape" || event.key === "Tab";
+        const activate = (event.key === "Enter" || event.key === " ") && !target?.closest(".canvas-header");
+        if (!navigate && !activate) return;
+      } else if (target?.closest(".canvas-header")) {
+        return;
+      }
+      stage.finish();
     };
     shell.addEventListener("pointerdown", onInteract, { capture: true });
     shell.addEventListener("wheel", onInteract, { capture: true, passive: true });
@@ -144,83 +148,68 @@ export function GalleryApp({ view }: GalleryAppProps) {
     };
   }, []);
 
-  const onFocusChange = useCallback(
-    (workId: string | null) => {
-      const params = new URLSearchParams(window.location.search);
-      const current = params.get("work");
-      if (current === workId) return;
+  const onFocusChange = useCallback((workId: string | null) => {
+    const url = new URL(window.location.href);
+    const current = url.searchParams.get("work");
+    if (current === workId) return;
 
-      if (workId) params.set("work", workId);
-      else params.delete("work");
-      const url = urlFor(pathname, params);
+    if (workId) url.searchParams.set("work", workId);
+    else url.searchParams.delete("work");
 
-      if (workId && !current) {
-        window.history.pushState(null, "", withBase(url));
-        pushedRef.current = true;
-      } else if (!workId && pushedRef.current) {
-        pushedRef.current = false;
-        window.history.back();
-      } else {
-        window.history.replaceState(null, "", withBase(url));
-      }
-    },
-    [pathname],
-  );
+    // Mark the entry itself so Forward → close still returns to the overview.
+    // A direct link has no overview behind it, so it closes in place.
+    const returnView = window.history.state?.galleryReturnView;
+    if (workId && !works.some((work) => work.id === current)) {
+      window.history.pushState({ galleryReturnView: viewFromSearch(url.search) }, "", url);
+    } else if (!workId && returnView === viewFromSearch(url.search)) {
+      window.history.back();
+    } else {
+      window.history.replaceState(workId ? { galleryReturnView: returnView } : null, "", url);
+    }
+  }, []);
 
-  const onViewChange = useCallback(
-    (next: GalleryView) => {
-      if (next === activeView) return;
-      const sources =
-        stageRef.current?.captureSnapshot() ??
-        viewHandleRef.current?.captureSnapshot() ??
-        [];
-      pendingMorphRef.current = { sources, fromView: activeView };
-      setActiveView(next);
+  const onViewChange = (next: GalleryView) => {
+    if (next === activeView) return;
+    switchView(next);
+    const url = new URL(window.location.href);
+    if (next === "ring") url.searchParams.delete("view");
+    else url.searchParams.set("view", next);
+    const galleryReturnView = window.history.state?.galleryReturnView;
+    window.history.replaceState({ galleryReturnView }, "", url);
+  };
 
-      // Keep the open piece when switching views; update URL synchronously in place.
-      const params = new URLSearchParams(window.location.search);
-      if (next === "ring") params.delete("view");
-      else params.set("view", next);
-      pushedRef.current = false;
-      window.history.replaceState(null, "", withBase(urlFor(pathname, params)));
-    },
-    [activeView, pathname],
-  );
+  const View = activeView === "ring" ? RingGallery : activeView === "orb" ? OrbGallery : FieldGallery;
 
   return (
-    <div ref={shellRef} className="canvas-shell">
-      <GalleryHeader view={activeView} onViewChange={onViewChange} />
+    <div ref={shellRef} className="canvas-shell" data-view={activeView}>
+      <GalleryHeader
+        view={activeView}
+        currentWork={requestedWork}
+        onViewChange={onViewChange}
+        onSelect={onFocusChange}
+        indexOpen={indexOpen}
+        onIndexChange={setIndexOpen}
+      />
+      <GalleryTools
+        video={video}
+        view={activeView}
+        currentWork={requestedWork}
+        paused={paused}
+        onPauseChange={setPaused}
+      />
       <TransitionStage stageRef={stageRef} viewport={viewport} />
-      {activeView === "orb" ? (
-        <OrbGallery
-          key="orb"
-          requestedWork={requestedWork}
-          onFocusChange={onFocusChange}
-          viewport={viewport}
-          handleRef={viewHandleRef}
-          startHidden
-          skipBuiltInIntro
-        />
-      ) : activeView === "ring" ? (
-        <RingGallery
-          key="ring"
-          requestedWork={requestedWork}
-          onFocusChange={onFocusChange}
-          viewport={viewport}
-          handleRef={viewHandleRef}
-          startHidden
-          skipBuiltInIntro
-        />
-      ) : (
-        <FieldGallery
-          key="field"
-          requestedWork={requestedWork}
-          onFocusChange={onFocusChange}
-          viewport={viewport}
-          handleRef={viewHandleRef}
-          startHidden
-          skipBuiltInIntro
-        />
+      {viewport && (
+        <ActiveVideoRef value={setVideo}>
+          <View
+            requestedWork={requestedWork}
+            onFocusChange={onFocusChange}
+            paused={paused || indexOpen}
+            viewport={viewport}
+            handleRef={viewHandleRef}
+            startHidden
+            skipBuiltInIntro
+          />
+        </ActiveVideoRef>
       )}
     </div>
   );

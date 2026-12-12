@@ -2,6 +2,7 @@ import type { NextConfig } from "next";
 import { BASE_PATH } from "./lib/basePath";
 
 const nextConfig: NextConfig = {
+  devIndicators: false,
   // Served at litt.design/art — see lib/basePath.ts.
   basePath: BASE_PATH,
   // The bare deployment domain still lands on the gallery.
@@ -31,7 +32,9 @@ const nextConfig: NextConfig = {
       { pathname: `${BASE_PATH}/logo.png`, search: "" },
     ],
     // Keep in sync with TILE_QUALITY / DETAIL_QUALITY in components/WorkImage.tsx.
-    qualities: [70, 85],
+    qualities: [62, 85],
+    // Avoid jumping from 128 to 256 px for every small portrait on the rim.
+    imageSizes: [48, 64, 96, 128, 160, 192, 224, 256, 320, 384, 512],
     formats: ["image/avif", "image/webp"],
     // Catalog files are replaced in place rarely; a week is a fair cache.
     minimumCacheTTL: 60 * 60 * 24 * 7,

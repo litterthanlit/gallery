@@ -74,7 +74,7 @@ function stepMatrix(step: TransformStep): Float32Array {
   return matrix;
 }
 
-function multiply(a: Float32Array, b: Float32Array): Float32Array {
+export function multiply(a: Float32Array, b: Float32Array): Float32Array {
   const out = new Float32Array(16);
   for (let col = 0; col < 4; col += 1) {
     for (let row = 0; row < 4; row += 1) {
