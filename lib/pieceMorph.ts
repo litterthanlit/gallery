@@ -6,8 +6,8 @@ import { ORB_PERSPECTIVE, smoothstep } from "@/lib/orbLayout";
 import type { StagePiece } from "@/lib/stageRenderer";
 import type { PieceRect, Viewport } from "@/lib/transitionTypes";
 
-export const ENTRY_DURATION_MS = 2450;
-export const MORPH_DURATION_MS = 920;
+export const ENTRY_DURATION_MS = 1250;
+export const MORPH_DURATION_MS = 850;
 
 type Vec3 = { x: number; y: number; z: number };
 type Quat = { x: number; y: number; z: number; w: number };
@@ -74,8 +74,6 @@ type MorphTrack = {
   delay: number;
   duration: number;
   focused: boolean;
-  fromCurved: boolean;
-  toCurved: boolean;
   image?: HTMLImageElement;
 };
 
@@ -249,7 +247,8 @@ export function pieceRectToPose(rect: PieceRect, viewport: Viewport): Pose3D {
       shadow: rect.shadow ?? 0,
       radius: rect.radius ?? 1,
       blur: rect.blur ?? 0,
-      sortBias: rect.focused ? 10000 : 0,
+      // A captured card may still have the depth bias of its previous view.
+      sortBias: rect.focused ? 10000 : rect.depth - m[14]!,
     };
   }
 
@@ -538,8 +537,6 @@ export function buildMorphChoreography(
   const usedSources = new Set<PieceRect>();
 
   const maxDist = Math.max(1, Math.hypot(viewport.width * 0.5, viewport.height * 0.5));
-  const fromCurved = fromView === "orb";
-  const toCurved = toView === "orb";
 
   const makeArc = (from: Pose3D, to: Pose3D, index: number, focused: boolean): Vec3 => {
     if (focused) return { x: 0, y: 0, z: 24 };
@@ -616,8 +613,6 @@ export function buildMorphChoreography(
         delay,
         duration: 1 - delay,
         focused: Boolean(target.focused),
-        fromCurved: fromCurved && !source.focused,
-        toCurved: toCurved && !target.focused,
         image: target.image ?? source.image,
       });
       trackIdx += 1;
@@ -657,8 +652,6 @@ export function buildMorphChoreography(
           delay,
           duration: 1 - delay,
           focused: Boolean(dst.focused),
-          fromCurved: fromCurved && !nearest.focused,
-          toCurved: toCurved && !dst.focused,
           image: dst.image ?? nearest.image,
         });
       } else {
@@ -684,8 +677,6 @@ export function buildMorphChoreography(
           delay,
           duration: 1 - delay,
           focused: Boolean(dst.focused),
-          fromCurved: false,
-          toCurved: toCurved && !dst.focused,
           image: dst.image,
         });
       }
@@ -730,8 +721,6 @@ export function buildMorphChoreography(
         delay: 0,
         duration: 0.62,
         focused: false,
-        fromCurved: fromCurved && !src.focused,
-        toCurved: false,
         image: src.image,
       });
       trackIdx += 1;
@@ -824,7 +813,10 @@ function sampleEntry(
 
     // Primary catalog piece: travels ribbon → central cluster → ordered final place!
     const liveRect = track.targetKey ? liveByKey.get(track.targetKey) : undefined;
-    const targetPose = liveRect ? pieceRectToPose(liveRect, viewport) : track.initialTarget;
+    // While gathering, none of the view's live transforms contribute to the pose.
+    const myStart = orderStart + track.orderDelay;
+    const targetPose =
+      liveRect && t > myStart ? pieceRectToPose(liveRect, viewport) : track.initialTarget;
     if (!targetPose) continue;
 
     // Ribbon → cluster position.
@@ -848,7 +840,6 @@ function sampleEntry(
     const cFadeIn = smoothstep((rawS + 0.12) / 0.22);
 
     // Phase 2 progress for this piece (cluster → final target slot).
-    const myStart = orderStart + track.orderDelay;
     const myU = clamp01((t - myStart) / Math.max(0.08, 1 - myStart));
     const e = easeInOutQuart(myU);
 
@@ -913,41 +904,6 @@ function sampleMorph(
     const fromPose = track.from;
 
     const e = easeInOutQuart(localT);
-    const control: Vec3 = {
-      x: (fromPose.pos.x + toPose.pos.x) * 0.5 + track.arc.x,
-      y: (fromPose.pos.y + toPose.pos.y) * 0.5 + track.arc.y,
-      z: (fromPose.pos.z + toPose.pos.z) * 0.5 + track.arc.z,
-    };
-
-    const pos = evalQuadBezier(fromPose.pos, control, toPose.pos, e);
-    // Un-tilt swiftly when peeling off the Orb so cards face the viewer in flight;
-    // tilt smoothly onto the sphere as they land.
-    const rotT =
-      track.fromCurved && !track.toCurved
-        ? easeOutCubic(localT)
-        : !track.fromCurved && track.toCurved
-          ? easeInOutCubicLocal(localT)
-          : e;
-    const quat = quatSlerp(fromPose.quat, toPose.quat, rotT);
-    const width = lerp(fromPose.width, toPose.width, e);
-    const height = lerp(fromPose.height, toPose.height, e);
-
-    // Unbend swiftly when leaving Orb; bend smoothly in when landing on Orb.
-    let curveX = 0;
-    let curveY = 0;
-    if (track.fromCurved && !track.toCurved) {
-      const k = 1 - smoothstep(localT / 0.42);
-      curveX = fromPose.curveX * k;
-      curveY = fromPose.curveY * k;
-    } else if (!track.fromCurved && track.toCurved) {
-      const k = smoothstep((localT - 0.35) / 0.65);
-      curveX = toPose.curveX * k;
-      curveY = toPose.curveY * k;
-    } else if (track.fromCurved && track.toCurved) {
-      curveX = lerp(fromPose.curveX, toPose.curveX, e);
-      curveY = lerp(fromPose.curveY, toPose.curveY, e);
-    }
-
     let opacity: number;
     if (track.kind === "split" || track.kind === "enter") {
       opacity = toPose.opacity * smoothstep(localT / 0.45);
@@ -957,6 +913,44 @@ function sampleMorph(
       opacity = lerp(fromPose.opacity, toPose.opacity, e);
     }
     if (opacity <= 0.003) continue;
+
+    const control: Vec3 = {
+      x: (fromPose.pos.x + toPose.pos.x) * 0.5 + track.arc.x,
+      y: (fromPose.pos.y + toPose.pos.y) * 0.5 + track.arc.y,
+      z: (fromPose.pos.z + toPose.pos.z) * 0.5 + track.arc.z,
+    };
+
+    const pos = evalQuadBezier(fromPose.pos, control, toPose.pos, e);
+    // Un-tilt swiftly when peeling off the Orb so cards face the viewer in flight;
+    // tilt smoothly onto the sphere as they land.
+    // Switching again mid-flight can leave curvature on a card in any view.
+    const fromCurved = Boolean(fromPose.curveX || fromPose.curveY);
+    const toCurved = Boolean(toPose.curveX || toPose.curveY);
+    const rotT =
+      fromCurved && !toCurved
+        ? easeOutCubic(localT)
+        : !fromCurved && toCurved
+          ? easeInOutCubicLocal(localT)
+          : e;
+    const quat = quatSlerp(fromPose.quat, toPose.quat, rotT);
+    const width = lerp(fromPose.width, toPose.width, e);
+    const height = lerp(fromPose.height, toPose.height, e);
+
+    // Unbend swiftly when leaving Orb; bend smoothly in when landing on Orb.
+    let curveX = 0;
+    let curveY = 0;
+    if (fromCurved && !toCurved) {
+      const k = 1 - smoothstep(localT / 0.42);
+      curveX = fromPose.curveX * k;
+      curveY = fromPose.curveY * k;
+    } else if (!fromCurved && toCurved) {
+      const k = smoothstep((localT - 0.35) / 0.65);
+      curveX = toPose.curveX * k;
+      curveY = toPose.curveY * k;
+    } else if (fromCurved && toCurved) {
+      curveX = lerp(fromPose.curveX, toPose.curveX, e);
+      curveY = lerp(fromPose.curveY, toPose.curveY, e);
+    }
 
     const shadow = lerp(fromPose.shadow, toPose.shadow, e);
     const radius = lerp(fromPose.radius, toPose.radius, e);

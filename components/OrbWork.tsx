@@ -1,6 +1,6 @@
 "use client";
 
-import { memo } from "react";
+import { memo, useCallback } from "react";
 import { WorkImage } from "@/components/WorkImage";
 import type { OrbTile } from "@/lib/orbLayout";
 
@@ -32,12 +32,13 @@ export const OrbWork = memo(function OrbWork({
   onSelect,
   onHover,
 }: OrbWorkProps) {
+  const setButton = useCallback((el: HTMLButtonElement | null) => {
+    register(tile.key, el);
+  }, [register, tile.key]);
+
   return (
     <button
-      ref={(el) => {
-        register(tile.key, el);
-        return () => register(tile.key, null);
-      }}
+      ref={setButton}
       type="button"
       className={`canvas-work ${variant}${focused ? " is-focused" : ""}`}
       data-tile-key={tile.key}

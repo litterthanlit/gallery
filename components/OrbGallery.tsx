@@ -10,12 +10,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { GalleryCaption } from "@/components/GalleryCaption";
 import { works } from "@/data/works";
 import { OrbWork } from "@/components/OrbWork";
 import { easeInOutCubic, lerp } from "@/lib/camera";
 import { directionFromDelta, type NavDirection } from "@/lib/canvasLayout";
 import { createOrbRenderer, type OrbPiece, type OrbRenderer } from "@/lib/orbRenderer";
-import { toCss, toMatrix, type TransformStep } from "@/lib/transform3d";
+import { multiply, toCss, toMatrix, type TransformStep } from "@/lib/transform3d";
 import {
   clampPitch,
   FACING_POINTER_MIN,
@@ -93,6 +94,27 @@ const FOCUS_DIM = 0.88;
 const WHEEL_EXIT = 90;
 const PINCH_EXIT = 70;
 
+function localTransform(tile: OrbTile, lat: number, rise: number, scale: number) {
+  const steps: TransformStep[] = [
+    { op: "translate", x: tile.x, y: tile.y, z: tile.z },
+    { op: "rotateY", angle: tile.lon },
+    { op: "rotateX", angle: lat },
+    { op: "translate", x: 0, y: 0, z: rise },
+    { op: "scale", s: scale },
+  ];
+  return { css: toCss(steps), matrix: toMatrix(steps) };
+}
+
+// Spinning changes the camera, not the tile's local transform. Only rebuild
+// the transforms of pieces that have actually lifted off the surface.
+function prepareTile(tile: OrbTile) {
+  return {
+    ...tile,
+    normal: facingDirection(tile.lon, tile.lat),
+    rest: localTransform(tile, tile.lat, 0, 1),
+  };
+}
+
 function dollyRange(radius: number): { min: number; max: number } {
   return { min: -radius * 1.1, max: radius * 0.45 };
 }
@@ -127,6 +149,8 @@ type OrbGalleryProps = {
   startHidden?: boolean;
   /** Skip the legacy scale-in intro when TransitionStage drives entry/morphs. */
   skipBuiltInIntro?: boolean;
+  /** Stop the automatic spin while paused or browsing the index. */
+  paused?: boolean;
 };
 
 export function OrbGallery({
@@ -136,6 +160,7 @@ export function OrbGallery({
   handleRef,
   startHidden = false,
   skipBuiltInIntro = false,
+  paused = false,
 }: OrbGalleryProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -161,13 +186,13 @@ export function OrbGallery({
   const tiles = useMemo(
     () =>
       viewport && shape
-        ? placeOnOrb(works, shape, viewport.width, viewport.height)
+        ? placeOnOrb(works, shape, viewport.width, viewport.height).map(prepareTile)
         : [],
     [shape, viewport],
   );
 
   // Animation state lives in refs; the frame loop reads and paints it.
-  const tilesRef = useRef<OrbTile[]>([]);
+  const tilesRef = useRef<typeof tiles>([]);
   const radiusRef = useRef(0);
   const viewportSizeRef = useRef<Viewport>({ width: 0, height: 0 });
   const poseRef = useRef<OrbPose>({ pitch: IDLE_PITCH, yaw: IDLE_YAW, dolly: 0 });
@@ -180,9 +205,10 @@ export function OrbGallery({
   const introRef = useRef(skipBuiltInIntro ? 1 : 0);
   const transitionActiveRef = useRef(startHidden);
   const initialFocusHandledRef = useRef(false);
-  const dirtyRef = useRef(true);
+  const requestPaintRef = useRef<() => void>(() => {});
   const lastInteractionRef = useRef(0);
   const reducedMotionRef = useRef(false);
+  const pausedRef = useRef(paused);
   const focusedKeyRef = useRef<string | null>(null);
   const hoveredKeyRef = useRef<string | null>(null);
   const elementsRef = useRef(new Map<string, HTMLButtonElement>());
@@ -207,6 +233,20 @@ export function OrbGallery({
 
   useLayoutEffect(() => {
     tilesRef.current = tiles;
+    // Dolly is measured in CSS pixels. Preserve the same zoom and focus size
+    // when the orb resizes, including changes in the middle of a gesture.
+    if (radius > 0 && radiusRef.current > 0 && radius !== radiusRef.current) {
+      const ratio = radius / radiusRef.current;
+      poseRef.current.dolly *= ratio;
+      dollyTargetRef.current *= ratio;
+      const tween = tweenRef.current;
+      if (tween) {
+        tween.from.dolly *= ratio;
+        tween.to.dolly *= ratio;
+      }
+      if (dragRef.current) dragRef.current.base.dolly *= ratio;
+      if (pinchRef.current) pinchRef.current.dolly *= ratio;
+    }
     radiusRef.current = radius;
     if (viewport) viewportSizeRef.current = viewport;
     if (!initialFocusHandledRef.current && tiles.length > 0 && radius > 0) {
@@ -235,7 +275,7 @@ export function OrbGallery({
         }
       }
     }
-    dirtyRef.current = true;
+    requestPaintRef.current();
   }, [radius, requestedWork, skipBuiltInIntro, tiles, viewport]);
 
   // Follow the URL: open the requested work (its copy nearest the front), or
@@ -275,7 +315,7 @@ export function OrbGallery({
       dolly: clampDolly(next.dolly, radiusRef.current),
     };
     poseRef.current = clamped;
-    dirtyRef.current = true;
+    requestPaintRef.current();
   }, []);
 
   /** Stop a running tween, landing focus amounts where they were headed. */
@@ -287,7 +327,7 @@ export function OrbGallery({
     amounts.clear();
     if (tween.toKey) amounts.set(tween.toKey, 1);
     dollyTargetRef.current = poseRef.current.dolly;
-    dirtyRef.current = true;
+    requestPaintRef.current();
   }, []);
 
   const animateTo = useCallback(
@@ -305,7 +345,7 @@ export function OrbGallery({
         start: performance.now(),
         duration: reducedMotionRef.current ? 1 : duration,
       };
-      dirtyRef.current = true;
+      requestPaintRef.current();
     },
     [],
   );
@@ -317,6 +357,9 @@ export function OrbGallery({
       const hopping = focusedKeyRef.current !== null;
       const target = rotationToFront(tile.x, tile.y, tile.z);
       focusedKeyRef.current = key;
+      if (document.activeElement?.classList.contains("orb-work")) {
+        elementsRef.current.get(key)?.focus({ preventScroll: true });
+      }
       setFocusedKey(key);
       setHintVisible(false);
       onFocusChangeRef.current(tile.id);
@@ -349,7 +392,7 @@ export function OrbGallery({
     (direction: NavDirection) => {
       const current = focusedKeyRef.current;
       if (!current) return;
-      const { pitch, yaw } = poseRef.current;
+      const { pitch, yaw } = tweenRef.current?.to ?? poseRef.current;
       const list = tilesRef.current;
       const neighbor =
         findOrbNeighbor(list, current, direction, pitch, yaw) ??
@@ -369,7 +412,7 @@ export function OrbGallery({
 
   const spinBy = useCallback(
     (dPitch: number, dYaw: number) => {
-      const current = poseRef.current;
+      const current = tweenRef.current?.to ?? poseRef.current;
       markInteraction();
       setHintVisible(false);
       animateTo(
@@ -383,7 +426,7 @@ export function OrbGallery({
 
   /**
    * Write every tile's transform straight to the DOM and draw the bent pieces.
-   * Returns true while hover or hop easing, or an image upload, is pending.
+   * Returns true while hover or hop easing is pending.
    */
   const paint = useCallback((dt: number): boolean => {
     const rig = rigRef.current;
@@ -430,7 +473,7 @@ export function OrbGallery({
     const approach = (eased: Map<string, number>, key: string, target: number, rate: number) => {
       let value = eased.get(key) ?? 0;
       if (value === target) return value;
-      value += (target - value) * Math.min(1, dt * rate);
+      value += (target - value) * (reducedMotionRef.current ? 1 : Math.min(1, dt * rate));
       if (Math.abs(target - value) < 0.002) value = target;
       else settling = true;
       eased.set(key, value);
@@ -444,7 +487,7 @@ export function OrbGallery({
       const el = elementsRef.current.get(tile.key);
       if (!el) continue;
 
-      const normal = facingDirection(tile.lon, tile.lat);
+      const normal = tile.normal;
       const facing = (rotatePoint(normal.x, normal.y, normal.z, pitch, yaw).z + 1) / 2;
       const amount = amounts.get(tile.key) ?? 0;
 
@@ -494,14 +537,8 @@ export function OrbGallery({
         focusRise(r) * peel +
         r * (HOP_ARC * arc * Math.sin(Math.PI * amount) + HOVER_RISE * hover * (1 - peel));
       const lat = lerp(tile.lat, tile.openLat, peel);
-      const tileSteps: TransformStep[] = [
-        { op: "translate", x: tile.x, y: tile.y, z: tile.z },
-        { op: "rotateY", angle: tile.lon },
-        { op: "rotateX", angle: lat },
-        { op: "translate", x: 0, y: 0, z: rise },
-        { op: "scale", s: scale },
-      ];
-      const transform = toCss(tileSteps);
+      const local = amount || hover ? localTransform(tile, lat, rise, scale) : tile.rest;
+      const transform = local.css;
       if (appliedTransformRef.current.get(tile.key) !== transform) {
         appliedTransformRef.current.set(tile.key, transform);
         el.style.transform = transform;
@@ -520,7 +557,7 @@ export function OrbGallery({
       if (onCanvas) {
         pieces.push({
           image,
-          matrix: toMatrix(tileSteps, camera),
+          matrix: multiply(camera, local.matrix),
           width: layoutWidth,
           height: layoutWidth / tile.aspect,
           // The surface's curvature where the piece sits, risen off it, in
@@ -557,8 +594,7 @@ export function OrbGallery({
 
     if (renderer) {
       const { width, height } = viewportSizeRef.current;
-      // Keep painting until every piece's image has loaded into a texture.
-      if (renderer.draw({ width, height, perspective: ORB_PERSPECTIVE, pieces })) settling = true;
+      renderer.draw({ width, height, perspective: ORB_PERSPECTIVE, pieces });
     }
 
     const title = titleRef.current;
@@ -595,8 +631,6 @@ export function OrbGallery({
     const spread = 0.55 + 0.45 * intro;
     const amounts = focusAmountsRef.current;
     const focused = focusedKeyRef.current;
-    const hovered = focused === null ? hoveredKeyRef.current : null;
-
     let topKey: string | null = null;
     let top = 0;
     let runnerUp = 0;
@@ -621,10 +655,10 @@ export function OrbGallery({
 
     for (let i = 0; i < list.length; i += 1) {
       const tile = list[i]!;
-      const normal = facingDirection(tile.lon, tile.lat);
+      const normal = tile.normal;
       const facing = (rotatePoint(normal.x, normal.y, normal.z, pitch, yaw).z + 1) / 2;
       const amount = amounts.get(tile.key) ?? 0;
-      const hover = tile.key === hovered ? hoverAmountsRef.current.get(tile.key) ?? 0 : 0;
+      const hover = hoverAmountsRef.current.get(tile.key) ?? 0;
       const arc = arcAmountsRef.current.get(tile.key) ?? 0;
 
       const resting = tile.tileWidth * (1 + HOVER_LIFT * hover);
@@ -647,14 +681,8 @@ export function OrbGallery({
         focusRise(r) * peel +
         r * (HOP_ARC * arc * Math.sin(Math.PI * amount) + HOVER_RISE * hover * (1 - peel));
       const lat = lerp(tile.lat, tile.openLat, peel);
-      const tileSteps: TransformStep[] = [
-        { op: "translate", x: tile.x, y: tile.y, z: tile.z },
-        { op: "rotateY", angle: tile.lon },
-        { op: "rotateX", angle: lat },
-        { op: "translate", x: 0, y: 0, z: rise },
-        { op: "scale", s: scale },
-      ];
-      const matrix = toMatrix(tileSteps, camera);
+      const local = amount || hover ? localTransform(tile, lat, rise, scale) : tile.rest;
+      const matrix = multiply(camera, local.matrix);
       const vz = matrix[14]!;
       const pScale = perspectiveScale(vz);
       const matScale = Math.hypot(matrix[0]!, matrix[1]!, matrix[2]!) || 1;
@@ -695,15 +723,11 @@ export function OrbGallery({
         if (viewportRef.current) {
           viewportRef.current.classList.toggle("is-transition-hidden", active);
         }
-        if (!active) {
-          paint(0);
-          dirtyRef.current = true;
-        }
       },
       onTransitionComplete() {
         lastInteractionRef.current = performance.now();
         paint(0);
-        dirtyRef.current = true;
+        requestPaintRef.current();
       },
     }),
     [computePieceRects, paint],
@@ -733,7 +757,7 @@ export function OrbGallery({
     const renderer = createOrbRenderer(canvas);
     rendererRef.current = renderer;
     const repaint = () => {
-      dirtyRef.current = true;
+      requestPaintRef.current();
     };
     canvas.addEventListener("webglcontextlost", repaint);
     canvas.addEventListener("webglcontextrestored", repaint);
@@ -751,35 +775,42 @@ export function OrbGallery({
     const sync = () => {
       reducedMotionRef.current = query.matches;
       if (query.matches) introRef.current = 1;
-      dirtyRef.current = true;
+      requestPaintRef.current();
     };
     sync();
     query.addEventListener("change", sync);
     return () => query.removeEventListener("change", sync);
   }, []);
 
-  // One loop drives intro, tweens, inertia, idle drift, and painting.
+  useEffect(() => {
+    pausedRef.current = paused;
+    if (paused) velocityRef.current = { pitch: 0, yaw: 0 };
+    requestPaintRef.current();
+  }, [paused]);
+
+  // Sleep between changes. An idle timer restarts drift without polling every
+  // frame, and image load events wake the renderer when a texture is ready.
   useEffect(() => {
     let raf = 0;
+    let idleTimer = 0;
     let last = performance.now();
     lastInteractionRef.current = last;
 
     const frame = (now: number) => {
+      raf = 0;
       const dt = Math.min(0.05, Math.max(0, (now - last) / 1000));
       last = now;
       const reduced = reducedMotionRef.current;
-      let dirty = dirtyRef.current;
-      dirtyRef.current = false;
 
       if (tilesRef.current.length > 0 && introRef.current < 1) {
         introRef.current = reduced ? 1 : Math.min(1, introRef.current + dt / INTRO_SECONDS);
-        dirty = true;
+        if (introRef.current < 1) requestPaintRef.current();
       }
 
       const tween = tweenRef.current;
       const pose = poseRef.current;
       if (tween) {
-        const t = Math.min(1, (now - tween.start) / tween.duration);
+        const t = reduced ? 1 : Math.max(0, Math.min(1, (now - tween.start) / tween.duration));
         const eased = easeInOutCubic(t);
         poseRef.current = {
           pitch: lerp(tween.from.pitch, tween.to.pitch, eased),
@@ -801,7 +832,7 @@ export function OrbGallery({
           if (tween.toKey) amounts.set(tween.toKey, 1);
           dollyTargetRef.current = poseRef.current.dolly;
         }
-        dirty = true;
+        requestPaintRef.current();
       } else if (!dragRef.current && !pinchRef.current && !transitionActiveRef.current) {
         const velocity = velocityRef.current;
         const speed = Math.hypot(velocity.pitch, velocity.yaw);
@@ -817,6 +848,7 @@ export function OrbGallery({
           };
         } else if (
           !reduced &&
+          !pausedRef.current &&
           focusedKeyRef.current === null &&
           hoveredKeyRef.current === null
         ) {
@@ -828,28 +860,34 @@ export function OrbGallery({
               yaw: next.yaw + AUTO_SPIN_SPEED * ramp * dt,
               pitch: next.pitch + (IDLE_PITCH - next.pitch) * Math.min(1, dt * 0.5) * ramp,
             };
+          } else {
+            idleTimer = window.setTimeout(requestPaintRef.current, AUTO_SPIN_DELAY - idleFor + 1);
           }
         }
         const dollyGap = dollyTargetRef.current - next.dolly;
         if (Math.abs(dollyGap) > 0.1) {
           next = { ...next, dolly: next.dolly + dollyGap * (reduced ? 1 : Math.min(1, dt * 12)) };
         }
-        if (next !== pose) {
-          setPose(next);
-          dirty = true;
-        }
+        if (next !== pose) setPose(next);
       }
 
-      if (dirty && paint(dt)) dirtyRef.current = true;
-      raf = requestAnimationFrame(frame);
+      if (!transitionActiveRef.current && paint(dt)) requestPaintRef.current();
     };
 
-    raf = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(raf);
+    requestPaintRef.current = () => {
+      window.clearTimeout(idleTimer);
+      if (!raf) raf = requestAnimationFrame(frame);
+    };
+    requestPaintRef.current();
+    return () => {
+      requestPaintRef.current = () => {};
+      window.clearTimeout(idleTimer);
+      cancelAnimationFrame(raf);
+    };
   }, [paint, setPose]);
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (event.defaultPrevented || isTypingTarget(event.target)) return;
+    if (event.defaultPrevented || isTypingTarget(event.target) || document.querySelector("dialog[open]")) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
 
     if (event.key === "Escape") {
@@ -875,6 +913,9 @@ export function OrbGallery({
 
     if (direction) {
       event.preventDefault();
+      if (viewportRef.current?.contains(document.activeElement)) {
+        viewportRef.current.focus({ preventScroll: true });
+      }
       if (direction === "left") spinBy(0, 0.55);
       else if (direction === "right") spinBy(0, -0.55);
       else if (direction === "up") spinBy(0.32, 0);
@@ -884,10 +925,10 @@ export function OrbGallery({
 
     if (
       (event.key === "Enter" || event.key === " ") &&
-      document.activeElement === viewportRef.current
+      (document.activeElement === viewportRef.current || document.activeElement === document.body)
     ) {
       event.preventDefault();
-      const { pitch, yaw } = poseRef.current;
+      const { pitch, yaw } = tweenRef.current?.to ?? poseRef.current;
       const tile = frontTile(tilesRef.current, pitch, yaw);
       if (tile) focusTile(tile.key);
     }
@@ -938,7 +979,7 @@ export function OrbGallery({
       }
       const zoom = event.deltaY * (event.ctrlKey ? 2.4 : 0.6);
       dollyTargetRef.current = clampDolly(dollyTargetRef.current - zoom, radiusRef.current);
-      dirtyRef.current = true;
+      requestPaintRef.current();
     };
 
     el.addEventListener("wheel", handleWheel, { passive: false });
@@ -953,9 +994,12 @@ export function OrbGallery({
 
     if (pointers.size === 2) {
       const [a, b] = [...pointers.values()];
+      velocityRef.current = { pitch: 0, yaw: 0 };
+      if (!focusedKeyRef.current) stopTween();
+      else if (dragRef.current?.moved) focusTile(focusedKeyRef.current);
       pinchRef.current = {
         distance: Math.hypot(a!.x - b!.x, a!.y - b!.y),
-        dolly: dollyTargetRef.current,
+        dolly: poseRef.current.dolly,
       };
       dragRef.current = null;
       suppressClickRef.current = true;
@@ -998,8 +1042,10 @@ export function OrbGallery({
         }
         return;
       }
-      dollyTargetRef.current = clampDolly(pinch.dolly + delta * 0.8, radiusRef.current);
-      dirtyRef.current = true;
+      stopTween();
+      const dolly = clampDolly(pinch.dolly + delta * 0.8, radiusRef.current);
+      dollyTargetRef.current = dolly;
+      setPose({ ...poseRef.current, dolly });
       return;
     }
 
@@ -1053,6 +1099,7 @@ export function OrbGallery({
   const endPointer = (event: React.PointerEvent<HTMLDivElement>) => {
     const pointers = pointersRef.current;
     if (!pointers.delete(event.pointerId)) return;
+    requestPaintRef.current();
 
     if (pinchRef.current) {
       if (pointers.size < 2) pinchRef.current = null;
@@ -1077,13 +1124,13 @@ export function OrbGallery({
         event.clientY - drag.startY,
         SWIPE_MIN_DISTANCE,
       );
-      if (direction) hop(direction);
+      if (direction && event.type !== "pointercancel") hop(direction);
       else focusTile(focused);
       return;
     }
 
     // A pause before release means the fling has already stopped.
-    if (performance.now() - drag.lastT > 90) {
+    if (event.type === "pointercancel" || performance.now() - drag.lastT > 90) {
       velocityRef.current = { pitch: 0, yaw: 0 };
     }
   };
@@ -1112,7 +1159,7 @@ export function OrbGallery({
     hoveredKeyRef.current = key;
     setHoveredKey(key);
     if (key) lastInteractionRef.current = performance.now();
-    dirtyRef.current = true;
+    requestPaintRef.current();
   }, []);
 
   const register = useCallback((key: string, el: HTMLButtonElement | null) => {
@@ -1131,7 +1178,7 @@ export function OrbGallery({
     appliedTransformRef.current.delete(key);
     appliedOpacityRef.current.delete(key);
     appliedInteractiveRef.current.delete(key);
-    dirtyRef.current = true;
+    requestPaintRef.current();
   }, []);
 
   const focusedTile = focusedKey
@@ -1141,11 +1188,6 @@ export function OrbGallery({
     !focusedTile && hoveredKey
       ? tiles.find((tile) => tile.key === hoveredKey) ?? null
       : null;
-  const catalogIndex = focusedTile
-    ? works.findIndex((work) => work.id === focusedTile.id)
-    : -1;
-  const compact = (viewport?.width ?? 1200) < 640;
-
   return (
     <>
       <div
@@ -1156,6 +1198,7 @@ export function OrbGallery({
         onPointerMove={onPointerMove}
         onPointerUp={endPointer}
         onPointerCancel={endPointer}
+        onLoadCapture={() => requestPaintRef.current()}
         onClick={onBackgroundClick}
         tabIndex={0}
         role="application"
@@ -1185,97 +1228,15 @@ export function OrbGallery({
         </div>
       </div>
 
-      <div
-        ref={titleRef}
-        className="orb-title"
-        style={{ fontSize: compact ? 14 : 15 }}
-        aria-hidden="true"
-      >
-        {focusedTile ? (
-          <>
-            <span className="canvas-work-name-title">{focusedTile.title}</span>
-            <span className="canvas-work-name-year">{focusedTile.year}</span>
-          </>
-        ) : null}
-      </div>
-
-      <p className="sr-only" aria-live="polite">
-        {focusedTile
-          ? `${focusedTile.title}, ${focusedTile.year}. ${catalogIndex + 1} of ${works.length}.`
-          : ""}
-      </p>
-
-      {transitionActive ? null : hoveredTile ? (
-        <p key={hoveredTile.key} className="canvas-hint orb-hover-label" aria-hidden="true">
-          {hoveredTile.title}
-          <span className="orb-hover-year">{hoveredTile.year}</span>
-        </p>
-      ) : hintVisible && !focusedTile ? (
-        <p className="canvas-hint">
-          {compact
-            ? "Drag to spin · tap a piece"
-            : "Drag to spin · scroll to zoom · click a piece"}
-        </p>
-      ) : null}
-
-      {focusedTile ? (
-        <>
-          <div
-            className={`canvas-caption${focusedTile.note ? "" : " canvas-caption-meta-only"}`}
-          >
-            {focusedTile.note ? (
-              <p className="canvas-caption-note">{focusedTile.note}</p>
-            ) : null}
-            <div className="canvas-caption-meta">
-              <span className="canvas-caption-index">
-                {String(catalogIndex + 1).padStart(2, "0")} /{" "}
-                {String(works.length).padStart(2, "0")}
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            className="orb-close"
-            aria-label="Back to the orb"
-            aria-keyshortcuts="Escape"
-            onClick={(event) => {
-              event.stopPropagation();
-              unfocus();
-            }}
-          >
-            <span aria-hidden="true">← Orb</span>
-            <kbd className="orb-close-key" aria-hidden="true">
-              Esc
-            </kbd>
-          </button>
-
-          <div className="canvas-focus-nav">
-            <button
-              type="button"
-              className="canvas-nav-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                hop("left");
-              }}
-              aria-label="Previous work"
-            >
-              ‹
-            </button>
-            <button
-              type="button"
-              className="canvas-nav-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                hop("right");
-              }}
-              aria-label="Next work"
-            >
-              ›
-            </button>
-          </div>
-        </>
-      ) : null}
+      <GalleryCaption
+        titleRef={titleRef}
+        view="orb"
+        focused={focusedTile}
+        hovered={transitionActive ? null : hoveredTile}
+        showHint={!transitionActive && hintVisible}
+        onClose={unfocus}
+        onNavigate={hop}
+      />
     </>
   );
 }

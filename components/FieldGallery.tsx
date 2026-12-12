@@ -12,6 +12,7 @@ import {
   useState,
 } from "react";
 import { WorkImage } from "@/components/WorkImage";
+import { GalleryCaption } from "@/components/GalleryCaption";
 import { works } from "@/data/works";
 import {
   clamp,
@@ -34,7 +35,6 @@ import {
   itemsInRect,
   nearestPlacement,
   overviewScale,
-  workIdOf,
   type FieldItem,
 } from "@/lib/fieldLayout";
 import type { GalleryViewHandle, PieceRect, Viewport } from "@/lib/transitionTypes";
@@ -63,6 +63,8 @@ const DRAG_THRESHOLD = 5;
 const SWIPE_MIN_DISTANCE = 64;
 /** Mount pieces this far (in viewports) beyond the edges so they're ready. */
 const OVERSCAN = 0.35;
+/** Refill before reaching the edge of the mounted area, including morph targets. */
+const REFILL_MARGIN = 0.12;
 const MAX_ZOOM = 3;
 
 function prefersReducedMotion(): boolean {
@@ -88,6 +90,32 @@ function cameraCenteredOn(x: number, y: number, scale: number, viewport: Viewpor
   };
 }
 
+function focusedCamera(item: FieldItem, viewport: Viewport): Camera {
+  const { width, height } = viewport;
+  const compact = width < 640;
+  const camera = fitRect(
+    { x: item.x, y: item.y, width: item.displayWidth, height: item.displayHeight },
+    width,
+    height,
+    compact ? 24 : 56,
+    compact ? 0.92 : 0.58,
+  );
+  // Keep the caption and gallery controls clear in short mobile viewports.
+  const scale = Math.min(
+    camera.scale,
+    (width * 0.84) / item.displayWidth,
+    (height * 0.58) / item.displayHeight,
+  );
+  const target = cameraCenteredOn(
+    item.x + item.displayWidth / 2,
+    item.y + item.displayHeight / 2,
+    scale,
+    viewport,
+  );
+  target.y -= 18;
+  return target;
+}
+
 function isTypingTarget(target: EventTarget | null): boolean {
   return (
     target instanceof HTMLElement &&
@@ -100,8 +128,9 @@ type FieldPieceProps = {
   item: FieldItem;
   focused: boolean;
   tileSizes: string;
-  onSelect: (id: string) => void;
-  registerImage: (itemId: string, workId: string, el: HTMLButtonElement | null) => void;
+  onSelect: (item: FieldItem, keyboard: boolean) => void;
+  onHover: (id: string | null) => void;
+  registerImage: (itemId: string, el: HTMLButtonElement | null) => void;
 };
 
 const FieldPiece = memo(function FieldPiece({
@@ -109,14 +138,19 @@ const FieldPiece = memo(function FieldPiece({
   focused,
   tileSizes,
   onSelect,
+  onHover,
   registerImage,
 }: FieldPieceProps) {
+  const setButton = useCallback((el: HTMLButtonElement | null) => {
+    registerImage(item.id, el);
+  }, [registerImage, item.id]);
+
+  // The detail is constrained by height as well as width. Portraits on
+  // wide displays otherwise request a much larger source than they show.
+  const heightLimit = Math.ceil(60 * item.width / item.height);
   return (
     <button
-      ref={(el) => {
-        registerImage(item.id, item.workId, el);
-        return () => registerImage(item.id, item.workId, null);
-      }}
+      ref={setButton}
       type="button"
       className={`field-item${focused ? " is-focused" : ""}`}
       style={{
@@ -127,15 +161,26 @@ const FieldPiece = memo(function FieldPiece({
       }}
       onClick={(event) => {
         event.stopPropagation();
-        onSelect(item.id);
+        onSelect(item, event.detail === 0);
       }}
+      onPointerEnter={(event) => {
+        if (event.pointerType === "mouse" && !event.buttons) onHover(item.id);
+      }}
+      onPointerLeave={(event) => {
+        if (event.pointerType === "mouse") onHover(null);
+      }}
+      onFocus={(event) => {
+        if (event.currentTarget.matches(":focus-visible")) onHover(item.id);
+      }}
+      onBlur={() => onHover(null)}
       aria-label={`${item.title}, ${item.year}`}
       aria-pressed={focused}
+      tabIndex={focused ? 0 : -1}
     >
       <WorkImage
         work={item}
         tileSizes={tileSizes}
-        detailSizes="(max-width: 640px) 92vw, 60vw"
+        detailSizes={`(max-width: 640px) min(84vw, ${heightLimit}vh), min(60vw, ${heightLimit}vh)`}
         detail={focused}
         loading="eager"
       />
@@ -169,26 +214,20 @@ export function FieldGallery({
     if (requestedWork && skipBuiltInIntro) {
       const item = nearestPlacement(layout, requestedWork, start.x, start.y);
       if (item) {
-        const compactView = externalViewport.width < 640;
-        cam = fitRect(
-          { x: item.x, y: item.y, width: item.displayWidth, height: item.displayHeight },
-          externalViewport.width,
-          externalViewport.height,
-          compactView ? 24 : 56,
-          compactView ? 0.92 : 0.58,
-        );
-        cam.y -= 18;
+        cam = focusedCamera(item, externalViewport);
         focusedItem = item;
       }
     }
-    const nearby = itemsInRect(layout, viewRect(cam, externalViewport, OVERSCAN));
-    return { home, cam, focusedItem, nearby };
+    const bounds = viewRect(cam, externalViewport, OVERSCAN);
+    return { home, cam, focusedItem, bounds, nearby: itemsInRect(layout, bounds) };
     // Only used to seed initial state on mount when switching views.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const [items, setItems] = useState<FieldItem[]>(() => initialMount?.nearby ?? []);
-  const [focusedId, setFocusedId] = useState<string | null>(() => initialMount?.focusedItem?.id ?? null);
+  const [focusedItem, setFocusedItem] = useState<FieldItem | null>(initialMount?.focusedItem ?? null);
+  const focusedId = focusedItem?.id;
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [hintVisible, setHintVisible] = useState(() => !initialMount?.focusedItem);
   const [isPanning, setIsPanning] = useState(false);
   const [transitionActive, setTransitionActiveState] = useState(startHidden);
@@ -197,18 +236,15 @@ export function FieldGallery({
   const viewportSizeRef = useRef<Viewport>(externalViewport ?? { width: 0, height: 0 });
   const homeScaleRef = useRef(initialMount?.home ?? 1);
   const initializedRef = useRef(initialMount !== null);
-  const transitionActiveRef = useRef(startHidden);
-  const itemsKeyRef = useRef(initialMount ? initialMount.nearby.map((i) => i.id).join("|") : "");
-  const focusedIdRef = useRef<string | null>(initialMount?.focusedItem?.id ?? null);
+  const mountedBoundsRef = useRef<Rect | null>(initialMount?.bounds ?? null);
   const focusedItemRef = useRef<FieldItem | null>(initialMount?.focusedItem ?? null);
   const itemImagesRef = useRef(new Map<string, HTMLImageElement>());
-  const workImagesRef = useRef(new Map<string, HTMLImageElement>());
   const tweenRef = useRef<number | null>(null);
   const inertiaRef = useRef<number | null>(null);
   const velocityRef = useRef({ x: 0, y: 0 });
   const idleTimerRef = useRef<number | null>(null);
   const pointersRef = useRef(new Map<number, { x: number; y: number }>());
-  const pinchRef = useRef<{ distance: number; scale: number } | null>(null);
+  const pinchRef = useRef<{ distance: number; camera: Camera; x: number; y: number } | null>(null);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -217,7 +253,6 @@ export function FieldGallery({
     lastY: number;
     lastT: number;
     moved: boolean;
-    start: Camera;
   } | null>(null);
   const suppressClickRef = useRef(false);
   const onFocusChangeRef = useRef(onFocusChange);
@@ -227,17 +262,35 @@ export function FieldGallery({
   }, [onFocusChange]);
 
   const registerImage = useCallback(
-    (itemId: string, workId: string, el: HTMLButtonElement | null) => {
+    (itemId: string, el: HTMLButtonElement | null) => {
       const img = el?.querySelector<HTMLImageElement>("img.canvas-work-image");
       if (img) {
         itemImagesRef.current.set(itemId, img);
-        workImagesRef.current.set(workId, img);
       } else {
         itemImagesRef.current.delete(itemId);
       }
     },
     [],
   );
+
+  // Overscan keeps offscreen buttons mounted. Let the browser track visibility
+  // instead of measuring every tile on every camera frame.
+  useLayoutEffect(() => {
+    const world = worldRef.current;
+    if (!world) return;
+    const buttons = world.querySelectorAll<HTMLButtonElement>(".field-item");
+    if (focusedId) {
+      for (const button of buttons) button.tabIndex = button.classList.contains("is-focused") ? 0 : -1;
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        (entry.target as HTMLButtonElement).tabIndex = entry.intersectionRatio >= 0.5 ? 0 : -1;
+      }
+    }, { threshold: 0.5 });
+    for (const button of buttons) observer.observe(button);
+    return () => observer.disconnect();
+  }, [items, focusedId]);
 
   /** Keep the caption pinned under the open piece, in screen space. */
   const placeTitle = useCallback(() => {
@@ -274,13 +327,23 @@ export function FieldGallery({
         }, 180);
       }
       const size = viewportSizeRef.current;
-      if (size.width > 0) {
-        const nearby = itemsInRect(layout, viewRect(next, size, OVERSCAN));
-        const key = nearby.map((item) => item.id).join("|");
-        if (key !== itemsKeyRef.current) {
-          itemsKeyRef.current = key;
-          setItems(nearby);
-        }
+      // Reuse the overscan until we pan near an edge, or zoom in enough
+      // that the previous bounds retain too many offscreen tiles.
+      const bounds = mountedBoundsRef.current;
+      const needed = viewRect(next, size, REFILL_MARGIN);
+      if (
+        !bounds ||
+        needed.x < bounds.x || needed.y < bounds.y ||
+        needed.x + needed.width > bounds.x + bounds.width ||
+        needed.y + needed.height > bounds.y + bounds.height ||
+        bounds.width > needed.width * 1.8 || bounds.height > needed.height * 1.8
+      ) {
+        const nextBounds = viewRect(next, size, OVERSCAN);
+        mountedBoundsRef.current = nextBounds;
+        const nearby = itemsInRect(layout, nextBounds);
+        setItems((prev) =>
+          prev.length === nearby.length && prev.every((item, i) => item === nearby[i]) ? prev : nearby,
+        );
       }
       placeTitle();
     },
@@ -300,9 +363,12 @@ export function FieldGallery({
       stopMotion();
       const from = cameraRef.current;
       const start = performance.now();
-      const ms = prefersReducedMotion() ? 1 : duration;
+      if (prefersReducedMotion()) {
+        applyCamera(target);
+        return;
+      }
       const tick = (now: number) => {
-        const t = Math.min(1, (now - start) / ms);
+        const t = clamp((now - start) / duration, 0, 1);
         const e = easeInOutCubic(t);
         applyCamera({
           x: lerp(from.x, target.x, e),
@@ -337,9 +403,8 @@ export function FieldGallery({
 
   const setFocus = useCallback(
     (item: FieldItem | null) => {
-      focusedIdRef.current = item?.id ?? null;
       focusedItemRef.current = item;
-      setFocusedId(item?.id ?? null);
+      setFocusedItem(item);
       onFocusChangeRef.current(item ? item.workId : null);
       placeTitle();
     },
@@ -348,34 +413,15 @@ export function FieldGallery({
 
   const focusItem = useCallback(
     (item: FieldItem) => {
-      const size = viewportSizeRef.current;
-      const compact = size.width < 640;
-      const target = fitRect(
-        { x: item.x, y: item.y, width: item.displayWidth, height: item.displayHeight },
-        size.width,
-        size.height,
-        compact ? 24 : 56,
-        compact ? 0.92 : 0.58,
-      );
-      // Leave room under the piece for its caption.
-      target.y -= 18;
       setFocus(item);
       setHintVisible(false);
-      animateTo(target, FOCUS_DURATION);
+      animateTo(focusedCamera(item, viewportSizeRef.current), FOCUS_DURATION);
     },
     [animateTo, setFocus],
   );
 
-  const findItem = useCallback(
-    (id: string) =>
-      itemsInRect(layout, viewRect(cameraRef.current, viewportSizeRef.current, 1.5)).find(
-        (item) => item.id === id,
-      ) ?? null,
-    [layout],
-  );
-
   const unfocus = useCallback(() => {
-    if (!focusedIdRef.current) return;
+    if (!focusedItemRef.current) return;
     setFocus(null);
     const size = viewportSizeRef.current;
     const cam = cameraRef.current;
@@ -386,9 +432,7 @@ export function FieldGallery({
 
   const hop = useCallback(
     (direction: NavDirection) => {
-      const id = focusedIdRef.current;
-      if (!id) return;
-      const current = findItem(id);
+      const current = focusedItemRef.current;
       if (!current) return;
       const around = itemsInRect(layout, {
         x: current.x - COLUMN_WIDTH * 3,
@@ -396,33 +440,32 @@ export function FieldGallery({
         width: COLUMN_WIDTH * 7,
         height: COLUMN_WIDTH * 8 + current.displayHeight,
       });
-      const next = findNeighbor(around, id, direction);
+      const next = findNeighbor(around, current.id, direction);
       if (next) focusItem(next as FieldItem);
     },
-    [findItem, focusItem, layout],
+    [focusItem, layout],
   );
 
   const onSelect = useCallback(
-    (id: string) => {
-      if (suppressClickRef.current) {
+    (item: FieldItem, keyboard: boolean) => {
+      if (!keyboard && suppressClickRef.current) {
         suppressClickRef.current = false;
         return;
       }
-      if (focusedIdRef.current === id) {
+      if (focusedItemRef.current?.id === item.id) {
         unfocus();
         return;
       }
-      const item = findItem(id);
-      if (item) focusItem(item);
+      focusItem(item);
     },
-    [findItem, focusItem, unfocus],
+    [focusItem, unfocus],
   );
 
   const computePieceRects = useCallback((): PieceRect[] => {
     const size = viewportSizeRef.current;
     if (size.width < 20 || size.height < 20) return [];
     const cam = cameraRef.current;
-    const focused = focusedIdRef.current;
+    const focused = focusedItemRef.current?.id;
     // Include items visible inside the viewport plus a tiny edge margin so pieces
     // peeking at the edges morph cleanly in and out.
     const visible = itemsInRect(layout, viewRect(cam, size, 0.08));
@@ -444,7 +487,7 @@ export function FieldGallery({
         shadow: 1,
         focused: isFocused,
         order: i,
-        image: itemImagesRef.current.get(item.id) ?? workImagesRef.current.get(item.workId),
+        image: itemImagesRef.current.get(item.id),
       });
     }
     return out;
@@ -456,7 +499,6 @@ export function FieldGallery({
       captureSnapshot: computePieceRects,
       getTargets: computePieceRects,
       setTransitionActive(active: boolean) {
-        transitionActiveRef.current = active;
         setTransitionActiveState(active);
         if (viewportRef.current) {
           viewportRef.current.classList.toggle("is-transition-hidden", active);
@@ -475,6 +517,8 @@ export function FieldGallery({
   // Sync camera & visible items whenever viewport arrives or resizes.
   useLayoutEffect(() => {
     if (!viewport || viewport.width < 40 || viewport.height < 40) return;
+    const previous = viewportSizeRef.current;
+    const previousHome = homeScaleRef.current;
     viewportSizeRef.current = viewport;
     const home = overviewScale(viewport.width);
     homeScaleRef.current = home;
@@ -482,10 +526,21 @@ export function FieldGallery({
       initializedRef.current = true;
       const start = homePoint(viewport.width);
       applyCamera(cameraCenteredOn(start.x, start.y, home, viewport));
-    } else {
-      applyCamera(cameraRef.current);
+    } else if (previous.width !== viewport.width || previous.height !== viewport.height) {
+      // A tween computed for the old viewport must not overwrite the resize.
+      stopMotion();
+      const focused = focusedItemRef.current;
+      if (focused) {
+        applyCamera(focusedCamera(focused, viewport));
+      } else {
+        const cam = cameraRef.current;
+        const x = (previous.width / 2 - cam.x) / cam.scale;
+        const y = (previous.height / 2 - cam.y) / cam.scale;
+        const scale = clamp(cam.scale * home / previousHome, home * 0.45, Math.max(home, MAX_ZOOM));
+        applyCamera(cameraCenteredOn(x, y, scale, viewport));
+      }
     }
-  }, [applyCamera, viewport]);
+  }, [applyCamera, stopMotion, viewport]);
 
   // Measure when standalone; when GalleryApp provides `viewport`, skip duplicate observer.
   useEffect(() => {
@@ -516,8 +571,7 @@ export function FieldGallery({
   // Follow the URL: open the requested work's nearest placement, or zoom back
   // out when it's cleared (e.g. the Back button).
   const followRequestedWork = useEffectEvent(() => {
-    const currentId = focusedIdRef.current;
-    const current = currentId ? workIdOf(currentId) : null;
+    const current = focusedItemRef.current?.workId ?? null;
     if (current === requestedWork) return;
     if (!requestedWork) {
       unfocus();
@@ -547,7 +601,7 @@ export function FieldGallery({
   }, [stopMotion]);
 
   const onKeyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (event.defaultPrevented || isTypingTarget(event.target)) return;
+    if (event.defaultPrevented || isTypingTarget(event.target) || document.querySelector("dialog[open]")) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === "Escape") {
       unfocus();
@@ -563,7 +617,7 @@ export function FieldGallery({
     if (direction) {
       event.preventDefault();
       setHintVisible(false);
-      if (focusedIdRef.current) {
+      if (focusedItemRef.current) {
         hop(direction);
         return;
       }
@@ -576,7 +630,8 @@ export function FieldGallery({
     }
     if (
       (event.key === "Enter" || event.key === " ") &&
-      document.activeElement === viewportRef.current
+      !focusedItemRef.current &&
+      (document.activeElement === viewportRef.current || document.activeElement === document.body)
     ) {
       event.preventDefault();
       const size = viewportSizeRef.current;
@@ -613,12 +668,12 @@ export function FieldGallery({
         const factor = Math.exp(-event.deltaY * 0.01);
         const scale = clamp(cam.scale * factor, homeScaleRef.current * 0.45, MAX_ZOOM);
         const next = zoomAt(cam, event.clientX - rect.left, event.clientY - rect.top, scale);
-        if (focusedIdRef.current && scale < cam.scale) setFocus(null);
+        if (focusedItemRef.current && scale < cam.scale) setFocus(null);
         applyCamera(next);
         return;
       }
       // Wandering off an open piece closes it (the camera stays put).
-      if (focusedIdRef.current) setFocus(null);
+      if (focusedItemRef.current) setFocus(null);
       const lines = event.deltaMode === 1 ? 16 : 1;
       applyCamera({ ...cam, x: cam.x - event.deltaX * lines, y: cam.y - event.deltaY * lines });
     };
@@ -633,11 +688,15 @@ export function FieldGallery({
     stopMotion();
     if (pointers.size === 2) {
       const [a, b] = [...pointers.values()];
+      const rect = event.currentTarget.getBoundingClientRect();
       pinchRef.current = {
-        distance: Math.hypot(a!.x - b!.x, a!.y - b!.y),
-        scale: cameraRef.current.scale,
+        distance: Math.max(1, Math.hypot(a!.x - b!.x, a!.y - b!.y)),
+        camera: cameraRef.current,
+        x: (a!.x + b!.x) / 2 - rect.left,
+        y: (a!.y + b!.y) / 2 - rect.top,
       };
       dragRef.current = null;
+      setIsPanning(false);
       suppressClickRef.current = true;
       return;
     }
@@ -651,7 +710,6 @@ export function FieldGallery({
       lastY: event.clientY,
       lastT: performance.now(),
       moved: false,
-      start: { ...cameraRef.current },
     };
   };
 
@@ -666,14 +724,17 @@ export function FieldGallery({
       const distance = Math.hypot(a!.x - b!.x, a!.y - b!.y);
       const rect = event.currentTarget.getBoundingClientRect();
       const scale = clamp(
-        pinch.scale * (distance / pinch.distance),
+        pinch.camera.scale * (distance / pinch.distance),
         homeScaleRef.current * 0.45,
         MAX_ZOOM,
       );
-      if (focusedIdRef.current && scale < cameraRef.current.scale * 0.9) setFocus(null);
-      applyCamera(
-        zoomAt(cameraRef.current, (a!.x + b!.x) / 2 - rect.left, (a!.y + b!.y) / 2 - rect.top, scale),
-      );
+      // Compare against the gesture start, not the last move event. Slow
+      // pinches can cross the threshold over dozens of tiny steps.
+      if (focusedItemRef.current && scale < pinch.camera.scale * 0.9) setFocus(null);
+      const next = zoomAt(pinch.camera, pinch.x, pinch.y, scale);
+      next.x += (a!.x + b!.x) / 2 - rect.left - pinch.x;
+      next.y += (a!.y + b!.y) / 2 - rect.top - pinch.y;
+      applyCamera(next);
       setHintVisible(false);
       return;
     }
@@ -689,6 +750,7 @@ export function FieldGallery({
       // Capture only once it's a drag, so plain taps still click pieces.
       event.currentTarget.setPointerCapture(event.pointerId);
       setIsPanning(true);
+      setHoveredId(null);
       setHintVisible(false);
     }
     const now = performance.now();
@@ -700,7 +762,7 @@ export function FieldGallery({
     velocity.y = lerp(velocity.y, dy / seconds, 0.6);
     const cam = cameraRef.current;
     // With a piece open the wall leans with the finger, then hops or settles.
-    const resistance = focusedIdRef.current ? 0.45 : 1;
+    const resistance = focusedItemRef.current ? 0.45 : 1;
     applyCamera({ ...cam, x: cam.x + dx * resistance, y: cam.y + dy * resistance });
     drag.lastX = event.clientX;
     drag.lastY = event.clientY;
@@ -724,7 +786,11 @@ export function FieldGallery({
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
 
-    const focused = focusedIdRef.current;
+    const focused = focusedItemRef.current;
+    if (event.type === "pointercancel") {
+      if (focused) focusItem(focused);
+      return;
+    }
     if (focused) {
       const direction = directionFromDelta(
         event.clientX - drag.startX,
@@ -734,8 +800,7 @@ export function FieldGallery({
       if (direction) {
         hop(direction);
       } else {
-        const item = findItem(focused);
-        if (item) focusItem(item);
+        focusItem(focused);
       }
       return;
     }
@@ -754,11 +819,10 @@ export function FieldGallery({
   const tileSizes = viewport
     ? `${Math.ceil(COLUMN_WIDTH * overviewScale(viewport.width) * 1.25)}px`
     : "240px";
-  const focusedItem = focusedId ? items.find((item) => item.id === focusedId) ?? null : null;
-  const focusedWork = focusedId ? works.find((work) => work.id === workIdOf(focusedId)) ?? null : null;
-  const catalogIndex = focusedWork ? works.indexOf(focusedWork) : -1;
-  const compact = (viewport?.width ?? 1200) < 640;
-
+  const focusedWork = focusedItem ? works.find((work) => work.id === focusedItem.workId) ?? null : null;
+  const hoveredTile = !focusedItem && !isPanning && hoveredId
+    ? items.find((item) => item.id === hoveredId)
+    : null;
   return (
     <>
       <div
@@ -792,6 +856,7 @@ export function FieldGallery({
                 focused={item.id === focusedId}
                 tileSizes={tileSizes}
                 onSelect={onSelect}
+                onHover={setHoveredId}
                 registerImage={registerImage}
               />
             ))}
@@ -799,90 +864,15 @@ export function FieldGallery({
         ) : null}
       </div>
 
-      <div
-        ref={titleRef}
-        className="orb-title"
-        style={{ fontSize: compact ? 14 : 15 }}
-        aria-hidden="true"
-      >
-        {focusedWork && focusedItem ? (
-          <>
-            <span className="canvas-work-name-title">{focusedWork.title}</span>
-            <span className="canvas-work-name-year">{focusedWork.year}</span>
-          </>
-        ) : null}
-      </div>
-
-      <p className="sr-only" aria-live="polite">
-        {focusedWork
-          ? `${focusedWork.title}, ${focusedWork.year}. ${catalogIndex + 1} of ${works.length}.`
-          : ""}
-      </p>
-
-      {!transitionActive && hintVisible && !focusedWork ? (
-        <p className="canvas-hint">
-          {compact ? "Drag to wander · tap a piece" : "Drag or scroll to wander · click a piece"}
-        </p>
-      ) : null}
-
-      {focusedWork ? (
-        <>
-          <div
-            className={`canvas-caption${focusedWork.note ? "" : " canvas-caption-meta-only"}`}
-          >
-            {focusedWork.note ? (
-              <p className="canvas-caption-note">{focusedWork.note}</p>
-            ) : null}
-            <div className="canvas-caption-meta">
-              <span className="canvas-caption-index">
-                {String(catalogIndex + 1).padStart(2, "0")} /{" "}
-                {String(works.length).padStart(2, "0")}
-              </span>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            className="orb-close"
-            aria-label="Back to the field"
-            aria-keyshortcuts="Escape"
-            onClick={(event) => {
-              event.stopPropagation();
-              unfocus();
-            }}
-          >
-            <span aria-hidden="true">← Field</span>
-            <kbd className="orb-close-key" aria-hidden="true">
-              Esc
-            </kbd>
-          </button>
-
-          <div className="canvas-focus-nav">
-            <button
-              type="button"
-              className="canvas-nav-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                hop("left");
-              }}
-              aria-label="Previous work"
-            >
-              ‹
-            </button>
-            <button
-              type="button"
-              className="canvas-nav-btn"
-              onClick={(event) => {
-                event.stopPropagation();
-                hop("right");
-              }}
-              aria-label="Next work"
-            >
-              ›
-            </button>
-          </div>
-        </>
-      ) : null}
+      <GalleryCaption
+        titleRef={titleRef}
+        view="field"
+        focused={focusedWork}
+        hovered={transitionActive ? null : hoveredTile ?? null}
+        showHint={!transitionActive && hintVisible}
+        onClose={unfocus}
+        onNavigate={hop}
+      />
     </>
   );
 }

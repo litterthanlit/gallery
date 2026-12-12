@@ -14,7 +14,7 @@ import {
 import { createStageRenderer, type StageRenderer } from "@/lib/stageRenderer";
 import type { GalleryViewHandle, PieceRect, Viewport } from "@/lib/transitionTypes";
 
-const IMAGE_WAIT_CAP_MS = 320;
+const IMAGE_WAIT_CAP_MS = 220;
 const IMAGE_READY_RATIO = 0.65;
 
 export type TransitionStageHandle = {
@@ -40,17 +40,13 @@ type TransitionStageProps = {
 type Running = {
   plan: ChoreographyPlan;
   activeHandle: GalleryViewHandle;
-  startedAt: number | null;
+  waitingForImages: boolean;
   waitStartedAt: number;
   elapsed: number;
   progress: number;
   speed: number;
   uniqueWorkIds: string[];
 };
-
-function prefersReducedMotion(): boolean {
-  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
 
 export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -64,15 +60,11 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
   }, [viewport]);
 
   useLayoutEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const renderer = createStageRenderer(canvas);
-    rendererRef.current = renderer;
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
       runningRef.current = null;
-      renderer.dispose();
+      rendererRef.current?.dispose();
       rendererRef.current = null;
     };
   }, []);
@@ -92,29 +84,41 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
     }
   };
 
-  const finishActive = (run: Running) => {
+  // Delay WebGL setup until an animation is needed. A reduced-motion visit
+  // should never pay for shaders, a drawing buffer, or texture uploads.
+  const getRenderer = () => {
+    const canvas = canvasRef.current;
+    if (!canvas || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return null;
+    rendererRef.current ??= createStageRenderer(canvas);
+    return rendererRef.current.ready ? rendererRef.current : null;
+  };
+
+  const finishActive = (activeHandle: GalleryViewHandle) => {
     stopLoop();
     runningRef.current = null;
-    run.activeHandle.setTransitionActive(false);
-    run.activeHandle.onTransitionComplete();
+    activeHandle.setTransitionActive(false);
+    activeHandle.onTransitionComplete();
     rendererRef.current?.clear();
     if (canvasRef.current) canvasRef.current.style.opacity = "0";
   };
 
   const startLoop = () => {
     stopLoop();
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
     let last = performance.now();
 
     const tick = (now: number) => {
       const run = runningRef.current;
       const renderer = rendererRef.current;
       const size = viewportRef.current;
-      if (!run || !renderer || size.width < 20 || size.height < 20) {
-        rafRef.current = null;
+      if (!run) return;
+      // The DOM view is hidden until handoff, even after a context loss.
+      if (!renderer?.ready || motion.matches || size.width < 20 || size.height < 20) {
+        finishActive(run.activeHandle);
         return;
       }
 
-      const dtMs = Math.min(100, Math.max(0, now - last));
+      const dtMs = Math.max(0, now - last);
       last = now;
 
       const liveTargets = run.activeHandle.getTargets();
@@ -122,12 +126,12 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
 
       // On initial entry, give the browser a brief moment for thumbnails to decode
       // so the ribbons sweep in with crisp artwork instead of blank frames.
-      if (run.startedAt === null) {
+      if (run.waitingForImages) {
         const ready = renderer.readyCount(run.uniqueWorkIds);
         const needed = Math.ceil(run.uniqueWorkIds.length * IMAGE_READY_RATIO);
         const waited = now - run.waitStartedAt;
         if (ready >= needed || waited >= IMAGE_WAIT_CAP_MS || run.uniqueWorkIds.length === 0) {
-          run.startedAt = now;
+          run.waitingForImages = false;
         } else {
           rafRef.current = requestAnimationFrame(tick);
           return;
@@ -139,7 +143,7 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
       run.progress = progress;
 
       if (progress >= 1) {
-        finishActive(run);
+        finishActive(run.activeHandle);
         return;
       }
 
@@ -163,15 +167,12 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
   useImperativeHandle(stageRef, () => ({
     startEntry(toView, activeHandle, vp) {
       viewportRef.current = vp;
-      if (prefersReducedMotion()) {
-        activeHandle.setTransitionActive(false);
-        activeHandle.onTransitionComplete();
-        rendererRef.current?.clear();
-        if (canvasRef.current) canvasRef.current.style.opacity = "0";
+      const targets = activeHandle.getTargets();
+      if (!targets.length || !getRenderer()) {
+        finishActive(activeHandle);
         return;
       }
 
-      const targets = activeHandle.getTargets();
       registerFromPieces(targets);
       activeHandle.setTransitionActive(true);
 
@@ -182,7 +183,7 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
       runningRef.current = {
         plan,
         activeHandle,
-        startedAt: null,
+        waitingForImages: true,
         waitStartedAt: now,
         elapsed: 0,
         progress: 0,
@@ -195,17 +196,14 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
 
     startMorph(sources, fromView, toView, activeHandle, vp) {
       viewportRef.current = vp;
-      registerFromPieces(sources);
       const targets = activeHandle.getTargets();
-      registerFromPieces(targets);
-
-      if (prefersReducedMotion() || sources.length === 0) {
-        activeHandle.setTransitionActive(false);
-        activeHandle.onTransitionComplete();
-        rendererRef.current?.clear();
-        if (canvasRef.current) canvasRef.current.style.opacity = "0";
+      const renderer = sources.length && targets.length ? getRenderer() : null;
+      if (!renderer) {
+        finishActive(activeHandle);
         return;
       }
+      registerFromPieces(sources);
+      registerFromPieces(targets);
 
       activeHandle.setTransitionActive(true);
       const plan = buildMorphChoreography(sources, targets, vp, fromView, toView);
@@ -214,7 +212,7 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
       runningRef.current = {
         plan,
         activeHandle,
-        startedAt: now,
+        waitingForImages: false,
         waitStartedAt: now,
         elapsed: 0,
         progress: 0,
@@ -223,16 +221,13 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
       };
 
       // Paint frame 0 synchronously so there is zero flash between the old view and the canvas.
-      const renderer = rendererRef.current;
-      if (renderer && canvasRef.current) {
-        canvasRef.current.style.opacity = "1";
-        renderer.draw({
-          width: vp.width,
-          height: vp.height,
-          perspective: ORB_PERSPECTIVE,
-          pieces: sampleChoreography(plan, 0, targets, vp),
-        });
-      }
+      if (canvasRef.current) canvasRef.current.style.opacity = "1";
+      renderer.draw({
+        width: vp.width,
+        height: vp.height,
+        perspective: ORB_PERSPECTIVE,
+        pieces: sampleChoreography(plan, 0, targets, vp),
+      });
 
       startLoop();
     },
@@ -254,7 +249,7 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
     nudgeComplete() {
       const run = runningRef.current;
       if (!run) return;
-      if (run.startedAt === null) run.startedAt = performance.now();
+      run.waitingForImages = false;
       // Gently accelerate the remaining flight so the user's hand always wins
       // without jarring jumps.
       run.speed = Math.max(run.speed, run.plan.mode === "entry" ? 3.8 : 2.6);

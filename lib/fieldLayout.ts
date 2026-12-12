@@ -34,6 +34,7 @@ type ColumnTemplate = {
 export type FieldLayout = {
   catalog: Work[];
   columns: ColumnTemplate[];
+  items: Map<string, FieldItem>;
 };
 
 /**
@@ -71,7 +72,12 @@ function stack(order: Work[], offset: number): ColumnTemplate {
   return { works: order, tops, heights, period: y, offset };
 }
 
+// The static catalog is immutable. Reuse its layout when switching views.
+const layouts = new WeakMap<Work[], FieldLayout>();
+
 export function createFieldLayout(catalog: Work[]): FieldLayout {
+  const cached = layouts.get(catalog);
+  if (cached) return cached;
   // Everything below works on catalog indices and typed arrays: this runs
   // thousands of trials when the Field first opens, so it has to be cheap.
   const n = catalog.length;
@@ -98,13 +104,12 @@ export function createFieldLayout(catalog: Work[]): FieldLayout {
   };
   const center = orders.map((order, t) => centersFor(order, offsets[t]!, new Float64Array(n)));
 
-  // below[t][a * n + b] = 1 when work b sits directly under work a in column t.
-  const belowFor = (order: number[], out: Uint8Array) => {
-    out.fill(0);
-    for (let i = 0; i < n; i++) out[order[i]! * n + order[(i + 1) % n]!] = 1;
+  // Every work has exactly one successor, so adjacency needs only n slots.
+  const belowFor = (order: number[], out: Uint32Array) => {
+    for (let i = 0; i < n; i++) out[order[i]!] = order[(i + 1) % n]!;
     return out;
   };
-  const below = orders.map((order) => belowFor(order, new Uint8Array(n * n)));
+  const below = orders.map((order) => belowFor(order, new Uint32Array(n)));
 
   /** Does column t with these centers keep every copy far enough apart? */
   const spaced = (t: number, mine: Float64Array) => {
@@ -113,10 +118,10 @@ export function createFieldLayout(catalog: Work[]): FieldLayout {
       const left = center[mod(t - k, count)]!;
       const right = center[mod(t + k, count)]!;
       for (let work = 0; work < n; work++) {
-        for (const other of [left[work]!, right[work]!]) {
-          const along = Math.abs(mine[work]! - other);
-          if (Math.min(along, period - along) - height[work]! < gap) return false;
-        }
+        const min = height[work]! + gap;
+        const a = Math.abs(mine[work]! - left[work]!);
+        const b = Math.abs(mine[work]! - right[work]!);
+        if (a < min || period - a < min || b < min || period - b < min) return false;
       }
     }
     return true;
@@ -128,14 +133,16 @@ export function createFieldLayout(catalog: Work[]): FieldLayout {
     const right = below[mod(t + 1, count)]!;
     let total = 0;
     for (let i = 0; i < n; i++) {
-      const pair = order[i]! * n + order[(i + 1) % n]!;
-      total += left[pair]! + right[pair]!;
+      const work = order[i]!;
+      const next = order[(i + 1) % n]!;
+      if (left[work] === next) total++;
+      if (right[work] === next) total++;
     }
     return total;
   };
 
   const trialCenters = new Float64Array(n);
-  for (let attempt = 0; attempt < VARIETY_ATTEMPTS; attempt++) {
+  for (let attempt = 0; n > 1 && attempt < VARIETY_ATTEMPTS; attempt++) {
     const t = attempt % count;
     // Mostly near swaps: they disturb fewer positions, so more survive.
     const i = Math.floor(rand() * n);
@@ -158,7 +165,9 @@ export function createFieldLayout(catalog: Work[]): FieldLayout {
       offsets[t]!,
     ),
   );
-  return { catalog, columns };
+  const layout = { catalog, columns, items: new Map<string, FieldItem>() };
+  layouts.set(catalog, layout);
+  return layout;
 }
 
 function mod(value: number, by: number): number {
@@ -172,13 +181,13 @@ export function workIdOf(itemId: string): string {
 
 // Items are pure functions of (column, repeat, slot); cache them so React
 // sees the same objects frame to frame and can skip re-rendering.
-const itemCache = new Map<string, FieldItem>();
 const ITEM_CACHE_LIMIT = 4000;
 
 function itemAt(layout: FieldLayout, column: number, repeat: number, slot: number): FieldItem {
   const template = layout.columns[mod(column, layout.columns.length)]!;
   const work = template.works[slot]!;
   const id = `${work.id}@${column}.${repeat}.${slot}`;
+  const itemCache = layout.items;
   const cached = itemCache.get(id);
   if (cached) return cached;
   const item: FieldItem = {
@@ -201,6 +210,7 @@ function itemAt(layout: FieldLayout, column: number, repeat: number, slot: numbe
 /** Every item overlapping `rect` (world units), top-to-bottom per column. */
 export function itemsInRect(layout: FieldLayout, rect: Rect): FieldItem[] {
   const out: FieldItem[] = [];
+  if (!layout.catalog.length) return out;
   const firstColumn = Math.floor(rect.x / PITCH);
   const lastColumn = Math.floor((rect.x + rect.width) / PITCH);
   const bottom = rect.y + rect.height;
@@ -208,7 +218,8 @@ export function itemsInRect(layout: FieldLayout, rect: Rect): FieldItem[] {
   for (let column = firstColumn; column <= lastColumn; column++) {
     if (column * PITCH + COLUMN_WIDTH < rect.x) continue;
     const template = layout.columns[mod(column, layout.columns.length)]!;
-    const firstRepeat = Math.floor((rect.y - template.offset) / template.period) - 1;
+    // The final item ends a gutter before the next period starts.
+    const firstRepeat = Math.floor((rect.y - template.offset) / template.period);
     const lastRepeat = Math.floor((bottom - template.offset) / template.period);
     for (let repeat = firstRepeat; repeat <= lastRepeat; repeat++) {
       const base = template.offset + repeat * template.period;
@@ -230,10 +241,13 @@ export function nearestPlacement(
   x: number,
   y: number,
 ): FieldItem | null {
-  const center = Math.floor(x / PITCH);
+  // From a gutter, the column on the right can be closer. Centering the
+  // search on the nearest column picks the nearest copy of each template.
+  const center = Math.round((x - COLUMN_WIDTH / 2) / PITCH);
+  const reach = Math.floor(layout.columns.length / 2);
   let best: FieldItem | null = null;
   let bestDistance = Infinity;
-  for (let column = center - 3; column <= center + 3; column++) {
+  for (let column = center - reach; column <= center + reach; column++) {
     const template = layout.columns[mod(column, layout.columns.length)]!;
     const slot = template.works.findIndex((work) => work.id === workId);
     if (slot < 0) continue;
