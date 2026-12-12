@@ -13,7 +13,7 @@ import {
 import { GalleryCaption } from "@/components/GalleryCaption";
 import { works } from "@/data/works";
 import { OrbWork } from "@/components/OrbWork";
-import { easeInOutCubic, lerp } from "@/lib/camera";
+import { depthOpacity, easeInOutCubic, lerp } from "@/lib/camera";
 import { directionFromDelta, type NavDirection } from "@/lib/canvasLayout";
 import { createOrbRenderer, type OrbPiece, type OrbRenderer } from "@/lib/orbRenderer";
 import { multiply, toCss, toMatrix, type TransformStep } from "@/lib/transform3d";
@@ -21,7 +21,6 @@ import {
   clampPitch,
   FACING_POINTER_MIN,
   facingDirection,
-  facingOpacity,
   findOrbNeighbor,
   focusDolly,
   focusRise,
@@ -468,7 +467,22 @@ export function OrbGallery({
       { op: "scale", s: spread },
     ];
     const camera = toMatrix([...rigSteps, ...stageSteps]);
-    return { pitch, yaw, dolly, intro, spread, amounts, focused, topKey, top, runnerUp, rigSteps, stageSteps, camera };
+    // Project the unlifted surface onto the camera's depth axis. Ignoring the
+    // dolly keeps the same work in focus as the visitor zooms in or out.
+    const depth = (point: { x: number; y: number; z: number }) =>
+      point.x * camera[2]! + point.y * camera[6]! + point.z * camera[10]!;
+    let front = 0;
+    for (const tile of tilesRef.current) front = Math.max(front, depth(tile));
+
+    const opacityFor = (tile: OrbTile, hover: number, shade: number, amount: number) => {
+      const surface = depthOpacity(depth(tile) / front, "orb", hover);
+      const fade = Math.max(0, (shade - DIM_FLATTEN) / (1 - DIM_FLATTEN));
+      return lerp(surface * (1 - FOCUS_DIM * fade), 1, amount) * Math.min(1, intro * 1.25);
+    };
+    return {
+      pitch, yaw, dolly, intro, spread, amounts, focused, topKey, top, runnerUp,
+      rigSteps, stageSteps, camera, depth, opacityFor,
+    };
   }, []);
 
   /**
@@ -483,9 +497,11 @@ export function OrbGallery({
     if (!rig || !stage || list.length === 0 || r === 0) return false;
 
     const {
-      pitch, yaw, dolly, intro, spread, amounts, focused, topKey, top, runnerUp, rigSteps, stageSteps, camera,
+      pitch, yaw, dolly, intro, spread, amounts, focused, topKey, top, runnerUp,
+      rigSteps, stageSteps, camera, depth, opacityFor,
     } = readFrame();
-    const hovered = focused === null ? hoveredKeyRef.current : null;
+    // Keep the highlight while a hovered piece travels into focus.
+    const highlighted = focused ?? hoveredKeyRef.current;
     rig.style.transform = toCss(rigSteps);
     stage.style.transform = toCss(stageSteps);
     const renderer = rendererRef.current?.ready ? rendererRef.current : null;
@@ -509,11 +525,10 @@ export function OrbGallery({
       const el = elementsRef.current.get(tile.key);
       if (!el) continue;
 
-      const normal = tile.normal;
-      const facing = (rotatePoint(normal.x, normal.y, normal.z, pitch, yaw).z + 1) / 2;
+      const facing = (depth(tile.normal) / spread + 1) / 2;
       const amount = amounts.get(tile.key) ?? 0;
 
-      const hover = approach(hoverAmountsRef.current, tile.key, tile.key === hovered ? 1 : 0, 14);
+      const hover = approach(hoverAmountsRef.current, tile.key, tile.key === highlighted ? 1 : 0, 14);
       // Eased so the arc settles rather than drops when focus moves mid-hop.
       const arc = approach(
         arcAmountsRef.current,
@@ -525,9 +540,7 @@ export function OrbGallery({
       const resting = tile.tileWidth * (1 + HOVER_LIFT * hover);
       const width = lerp(resting, tile.focusWidth, amount);
       const shade = tile.key === topKey ? runnerUp : top;
-      const fade = Math.max(0, (shade - DIM_FLATTEN) / (1 - DIM_FLATTEN));
-      const restingOpacity = facingOpacity(facing) * (1 - FOCUS_DIM * fade);
-      const opacity = lerp(restingOpacity, 1, amount) * Math.min(1, intro * 1.25);
+      const opacity = opacityFor(tile, hover, shade, amount);
       // Opening, a piece peels off the orb: it flattens and rises clear of
       // its neighbours, which would otherwise poke through it. The pieces
       // also bend into the orb as it first appears.
@@ -647,13 +660,11 @@ export function OrbGallery({
     const { width: vw, height: vh } = viewportSizeRef.current;
     if (list.length === 0 || r === 0 || vw < 20) return [];
 
-    const { pitch, yaw, intro, amounts, focused, topKey, top, runnerUp, camera } = readFrame();
+    const { intro, amounts, focused, topKey, top, runnerUp, camera, opacityFor } = readFrame();
     const out: PieceRect[] = [];
 
     for (let i = 0; i < list.length; i += 1) {
       const tile = list[i]!;
-      const normal = tile.normal;
-      const facing = (rotatePoint(normal.x, normal.y, normal.z, pitch, yaw).z + 1) / 2;
       const amount = amounts.get(tile.key) ?? 0;
       const hover = hoverAmountsRef.current.get(tile.key) ?? 0;
       const arc = arcAmountsRef.current.get(tile.key) ?? 0;
@@ -661,9 +672,7 @@ export function OrbGallery({
       const resting = tile.tileWidth * (1 + HOVER_LIFT * hover);
       const width = lerp(resting, tile.focusWidth, amount);
       const shade = tile.key === topKey ? runnerUp : top;
-      const fade = Math.max(0, (shade - DIM_FLATTEN) / (1 - DIM_FLATTEN));
-      const restingOpacity = facingOpacity(facing) * (1 - FOCUS_DIM * fade);
-      const opacity = lerp(restingOpacity, 1, amount) * Math.min(1, intro * 1.25);
+      const opacity = opacityFor(tile, hover, shade, amount);
 
       const peel = 1 - (1 - amount) ** 3;
       const bend =

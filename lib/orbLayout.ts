@@ -289,11 +289,6 @@ export function smoothstep(t: number): number {
   return x * x * (3 - 2 * x);
 }
 
-/** Facing is 0 (far side) … 1 (toward camera). Opaque until just past the rim. */
-export function facingOpacity(facing: number): number {
-  return 0.08 + 0.92 * smoothstep((facing - 0.15) / 0.27);
-}
-
 /** Front-most tile — the natural target for Enter in overview. */
 export function frontTile(
   tiles: OrbTile[],

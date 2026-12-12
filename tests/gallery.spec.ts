@@ -72,6 +72,46 @@ test("Orb fills the overview and keeps the open work centered across sizes", asy
   await expect(work).toBeInViewport({ ratio: 0.99 });
 });
 
+for (const view of ["ring", "orb"]) {
+  test(`${view} gradually fades works as they rotate away from the front`, async ({ page }) => {
+    await page.goto(`/art?view=${view}`);
+    const gallery = page.getByRole("application");
+    const works = gallery.getByRole("button");
+    const opacities = () => works.evaluateAll((buttons) =>
+      buttons.map((button) => Number(getComputedStyle(button).opacity)),
+    );
+    await expect.poll(opacities).toContain(1);
+    const before = await opacities();
+    await gallery.dispatchEvent("wheel", { deltaX: 1000 });
+    await expect.poll(async () => (await opacities())[before.indexOf(1)]).toBeLessThan(0.95);
+    const after = await opacities();
+    expect(after).toContain(1);
+    expect(before[after.indexOf(1)]).toBeLessThan(0.95);
+    // Count distinct tenths so small rounding differences don't pass as a gradient.
+    const intermediate = after.filter((opacity) => opacity > 0.1 && opacity < 0.95);
+    const levels = new Set(intermediate.map((opacity) => Math.round(opacity * 10)));
+    expect(levels.size).toBeGreaterThan(3);
+
+    if (view === "ring") {
+      const faded = works.nth(after.indexOf(Math.min(...after)));
+      await expect(faded).toBeInViewport();
+      await expect(faded).toHaveJSProperty("tabIndex", 0);
+      await expect(faded).toHaveCSS("pointer-events", "auto");
+      await faded.focus();
+      await expect(faded).toHaveCSS("opacity", "1");
+      await gallery.focus();
+      await expect(faded).not.toHaveCSS("opacity", "1");
+    }
+    // Enter opens the nearest work. Its neighbor should also become solid on selection.
+    const front = works.nth(after.indexOf(1));
+    await gallery.press("Enter");
+    await expect(front).toHaveAttribute("aria-pressed", "true");
+    await gallery.press("ArrowRight");
+    await expect(front).toHaveAttribute("aria-pressed", "false");
+    await expect(selection(page)).toHaveCSS("opacity", "1");
+  });
+}
+
 test("motion pieces stay paused with reduced motion", async ({ page }) => {
   await page.goto("/art?view=orb&work=litopia");
   await expect(selection(page)).toHaveAccessibleName("Litopia, 2024");

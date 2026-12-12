@@ -19,6 +19,8 @@ Every open piece has its own link: `/art?work=litopia` or `/art?view=field&work=
 
 **Index** lists the collection with thumbnails. Search by title or year, then select a piece or press **Enter** to open the first match. **Copy link** shares the current view and work. **Fullscreen** is available in supported browsers.
 
+In **Ring** and **Orb**, the nearest piece stays in full color as the others gradually fade with distance. Hover over a piece or press **Tab** to bring it into focus.
+
 **Pause** stops automatic rotation across Ring and Orb. Reduced motion skips the animated entrance, view transitions, and automatic rotation. Motion pieces show their poster until you press **Play** when reduced motion is enabled.
 
 ### Ring

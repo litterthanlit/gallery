@@ -13,7 +13,7 @@ import {
 import { GalleryCaption } from "@/components/GalleryCaption";
 import { works } from "@/data/works";
 import { OrbWork } from "@/components/OrbWork";
-import { easeInOutCubic, lerp } from "@/lib/camera";
+import { depthOpacity, easeInOutCubic, lerp } from "@/lib/camera";
 import { directionFromDelta, type NavDirection } from "@/lib/canvasLayout";
 import { lerpAngle, ORB_PERSPECTIVE } from "@/lib/orbLayout";
 import {
@@ -428,7 +428,8 @@ export function RingGallery({
       const amplitude = RELIEF * r * intro;
       const amounts = focusAmountsRef.current;
       const focused = focusedKeyRef.current;
-      const hovered = focused === null ? hoveredKeyRef.current : null;
+      // Keep the highlight while a hovered print travels into focus.
+      const highlighted = focused ?? hoveredKeyRef.current;
       let dim = 0;
       for (const value of amounts.values()) dim = Math.max(dim, value);
 
@@ -436,6 +437,9 @@ export function RingGallery({
       const restLayoutScale = view.perspective / (view.perspective - r);
       const crestLift = amplitude * swell(seconds);
       const project = createRingProjector(view, pose, crestLift);
+      // The nearest evenly spaced slot is also the work Enter will open.
+      const slot = (Math.PI * 2) / list.length;
+      const front = r * Math.cos(pose.yaw - Math.round(pose.yaw / slot) * slot);
       const introOpacity = smoothstep((intro - 0.3) / 0.6);
       const p = projectedRef.current;
       let hoverSettling = false;
@@ -444,10 +448,9 @@ export function RingGallery({
 
       for (const tile of list) {
         project(tile, p);
-        const facing = (p.side / r + 1) / 2;
         const amount = amounts.get(tile.key) ?? 0;
 
-        const hoverTarget = tile.key === hovered ? 1 : 0;
+        const hoverTarget = tile.key === highlighted ? 1 : 0;
         let hover = hoverAmountsRef.current.get(tile.key) ?? 0;
         if (!snapshot && hover !== hoverTarget) {
           hover += (hoverTarget - hover) * Math.min(1, dt * 14);
@@ -465,7 +468,7 @@ export function RingGallery({
         const centerY = lerp(restCenterY, vh / 2 - (compactRef.current ? 8 : 18), amount);
 
         const restingOpacity =
-          (0.81 + 0.19 * smoothstep(facing * 1.15)) * (1 - FOCUS_DIM * (dim - amount));
+          depthOpacity(p.side / front, "ring", hover) * (1 - FOCUS_DIM * (dim - amount));
         const opacity = lerp(restingOpacity, 1, amount) * introOpacity;
         const tilt = tileTilt(p.along, r, amount, hover);
         const element = elementsRef.current.get(tile.key);
