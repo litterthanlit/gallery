@@ -25,63 +25,46 @@ export function toCss(steps: TransformStep[]): string {
     .join(" ");
 }
 
-/**
- * Column-major 4×4 (WebGL's layout) for `transform: <steps>`, applied right
- * to left like CSS, after `start` (an ancestor's matrix) if given.
- */
-export function toMatrix(steps: TransformStep[], start = identity()): Float32Array {
-  let matrix = start;
-  for (const step of steps) matrix = multiply(matrix, stepMatrix(step));
-  return matrix;
-}
-
-function identity(): Float32Array {
-  const matrix = new Float32Array(16);
-  matrix[0] = matrix[5] = matrix[10] = matrix[15] = 1;
-  return matrix;
-}
-
-function stepMatrix(step: TransformStep): Float32Array {
-  const matrix = identity();
-  switch (step.op) {
-    case "translate":
-      matrix[12] = step.x;
-      matrix[13] = step.y;
-      matrix[14] = step.z;
-      break;
-    case "rotateX": {
-      const cos = Math.cos(step.angle);
-      const sin = Math.sin(step.angle);
-      matrix[5] = cos;
-      matrix[6] = sin;
-      matrix[9] = -sin;
-      matrix[10] = cos;
-      break;
-    }
-    case "rotateY": {
-      const cos = Math.cos(step.angle);
-      const sin = Math.sin(step.angle);
-      matrix[0] = cos;
-      matrix[2] = -sin;
-      matrix[8] = sin;
-      matrix[10] = cos;
-      break;
-    }
-    case "scale":
-      matrix[0] = matrix[5] = matrix[10] = step.s;
-      break;
-  }
-  return matrix;
-}
-
-export function multiply(a: Float32Array, b: Float32Array): Float32Array {
-  const out = new Float32Array(16);
-  for (let col = 0; col < 4; col += 1) {
-    for (let row = 0; row < 4; row += 1) {
-      let sum = 0;
-      for (let k = 0; k < 4; k += 1) sum += a[k * 4 + row]! * b[col * 4 + k]!;
-      out[col * 4 + row] = sum;
+/** Compose CSS transforms into a reusable column-major WebGL matrix.
+ * Post-multiplying by each step affects at most three columns. */
+export function writeMatrix(out: Float32Array, steps: TransformStep[]) {
+  out.fill(0);
+  out[0] = out[5] = out[10] = out[15] = 1;
+  for (const step of steps) {
+    switch (step.op) {
+      case "translate":
+        for (let i = 0; i < 3; i++) {
+          out[12 + i] += out[i] * step.x + out[4 + i] * step.y + out[8 + i] * step.z;
+        }
+        break;
+      case "scale":
+        for (let i = 0; i < 12; i++) out[i] *= step.s;
+        break;
+      case "rotateX":
+      case "rotateY": {
+        const col = step.op === "rotateX" ? 4 : 0;
+        const cos = Math.cos(step.angle);
+        const sin = Math.sin(step.op === "rotateX" ? step.angle : -step.angle);
+        for (let i = 0; i < 3; i++) {
+          const a = out[col + i];
+          const b = out[8 + i];
+          out[col + i] = a * cos + b * sin;
+          out[8 + i] = b * cos - a * sin;
+        }
+      }
     }
   }
-  return out;
+}
+
+/** World to view space. The output must be distinct from both inputs. */
+export function compose(out: Float32Array, camera: Float32Array, local: Float32Array) {
+  for (let col = 0; col < 16; col += 4) {
+    for (let row = 0; row < 4; row++) {
+      out[col + row] =
+        camera[row] * local[col] +
+        camera[4 + row] * local[col + 1] +
+        camera[8 + row] * local[col + 2] +
+        camera[12 + row] * local[col + 3];
+    }
+  }
 }

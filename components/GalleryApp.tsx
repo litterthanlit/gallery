@@ -4,8 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { useSearchParams } from "next/navigation";
 import { FieldGallery } from "@/components/FieldGallery";
 import { GalleryHeader, type GalleryView } from "@/components/GalleryHeader";
-import { OrbGallery } from "@/components/OrbGallery";
-import { RingGallery } from "@/components/RingGallery";
+import { SpatialGallery } from "@/components/SpatialGallery";
 import { TransitionStage, type TransitionStageHandle } from "@/components/TransitionStage";
 import { GalleryTools } from "@/components/GalleryTools";
 import { ActiveVideoRef } from "@/components/WorkImage";
@@ -72,7 +71,7 @@ export function GalleryApp({ view }: GalleryAppProps) {
     if (next === activeView) return;
     const sources =
       stageRef.current?.captureSnapshot() ??
-      viewHandleRef.current?.captureSnapshot() ??
+      viewHandleRef.current?.getTargets() ??
       [];
     pendingMorphRef.current = { sources, fromView: activeView };
     setActiveView(next);
@@ -178,7 +177,7 @@ export function GalleryApp({ view }: GalleryAppProps) {
     window.history.replaceState({ galleryReturnView }, "", url);
   };
 
-  const View = activeView === "ring" ? RingGallery : activeView === "orb" ? OrbGallery : FieldGallery;
+  const props = viewport && { requestedWork, onFocusChange, viewport, handleRef: viewHandleRef };
 
   return (
     <div ref={shellRef} className="canvas-shell" data-view={activeView}>
@@ -198,17 +197,13 @@ export function GalleryApp({ view }: GalleryAppProps) {
         onPauseChange={setPaused}
       />
       <TransitionStage stageRef={stageRef} viewport={viewport} />
-      {viewport && (
+      {props && (
         <ActiveVideoRef value={setVideo}>
-          <View
-            requestedWork={requestedWork}
-            onFocusChange={onFocusChange}
-            paused={paused || indexOpen}
-            viewport={viewport}
-            handleRef={viewHandleRef}
-            startHidden
-            skipBuiltInIntro
-          />
+          {activeView === "field" ? (
+            <FieldGallery {...props} />
+          ) : (
+            <SpatialGallery key={activeView} view={activeView} paused={paused || indexOpen} {...props} />
+          )}
         </ActiveVideoRef>
       )}
     </div>

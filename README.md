@@ -60,6 +60,14 @@ A Cosmos-style infinite canvas with roomier gutters: equal-width columns of work
 
 Layout constants (column width, gutter, how many columns fit) live in [`lib/fieldLayout.ts`](lib/fieldLayout.ts).
 
+## How a frame reaches the screen
+
+[`GalleryApp`](components/GalleryApp.tsx) owns browser history and measures the viewport. It mounts one view at a time. [`useGalleryInput`](components/useGalleryInput.ts) handles gestures and keyboard input across all three views. Each camera decides how to respond.
+
+- **Ring and Orb** share [`SpatialMotion`](lib/spatialMotion.ts) for camera movement and focus. [`spatialFrame`](lib/spatialFrame.ts) projects tiles into reusable buffers. [`spatialPlayer`](lib/spatialPlayer.ts) schedules frames and applies the results to buttons and the Orb canvas. Both views sleep between interactions until an image loads or idle rotation resumes.
+- **Field** moves a single world element. [`fieldCamera`](lib/fieldCamera.ts) keeps a margin of mounted tiles around the viewport so small pans can reuse the same list. Each placement has its own ID, while the URL uses the catalog work ID.
+- **Entry and view switches** use [`TransitionStage`](components/TransitionStage.tsx). It reads the incoming view's projected tiles through `getTargets()` and calls `reveal()` when the view can take over. Treat target data as read-only and valid for the current frame. Capture a new snapshot when redirecting an animation in progress.
+
 ## Link previews
 
 Shared links unfurl with a generated card: `/art/og` for the gallery and `/art/og?work=<id>` for a single piece (the artwork, title, year and its number in the catalog). Cards are rendered on demand by [`app/og/route.tsx`](app/og/route.tsx) and cached for a week.
@@ -88,6 +96,7 @@ Images are resized and converted (AVIF/WebP) by `next/image` on request, so drop
 ## Checks
 
 ```bash
+npm test
 npm run lint
 npm run build
 npx playwright install chromium

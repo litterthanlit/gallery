@@ -353,7 +353,7 @@ button:focus-visible,
   cursor: grabbing;
 }
 
-/* The Field: an endless masonry wall, eased in once measured. */
+/* The Field: an endless masonry wall. */
 .field-viewport {
   outline: none;
 }
@@ -367,11 +367,6 @@ button:focus-visible,
   top: 0;
   left: 0;
   transform-origin: 0 0;
-  animation: canvas-world-in 0.6s ease both;
-}
-
-.field-world.is-transition-managed {
-  animation: none;
 }
 
 .field-item {
@@ -424,15 +419,6 @@ button:focus-visible,
   cursor: zoom-out;
 }
 
-@keyframes canvas-world-in {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-
 .orb-viewport {
   /* Keep the 3D scene in its own layer so pieces never paint over the header. */
   z-index: 0;
@@ -451,13 +437,6 @@ button:focus-visible,
   top: 50%;
   width: 0;
   height: 0;
-  transform-style: preserve-3d;
-  will-change: transform;
-}
-
-.orb-stage {
-  position: absolute;
-  inset: 0;
   transform-style: preserve-3d;
   will-change: transform;
 }

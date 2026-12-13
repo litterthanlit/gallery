@@ -2,18 +2,12 @@
 
 import { memo, useCallback } from "react";
 import { WorkImage } from "@/components/WorkImage";
-import type { OrbTile } from "@/lib/orbLayout";
+import type { Tile } from "@/lib/spatialMotion";
 
-type StageTile = Pick<
-  OrbTile,
-  "key" | "id" | "title" | "year" | "src" | "width" | "height" | "video" | "tileSizePx" | "focusSizePx"
->;
-
-type OrbWorkProps = {
-  tile: StageTile;
+type SpatialWorkProps = {
+  tile: Tile;
   focused: boolean;
-  /** View-specific class; the Ring reuses this tile with its own styles. */
-  variant?: "orb-work" | "ring-work";
+  variant: "orb-work" | "ring-work";
   register: (key: string, el: HTMLButtonElement | null) => void;
   onSelect: (key: string) => void;
   onHover: (key: string | null) => void;
@@ -24,21 +18,23 @@ type OrbWorkProps = {
  * order are written every frame by the gallery straight to the DOM, so React
  * only renders this when focus changes.
  */
-export const OrbWork = memo(function OrbWork({
+export const SpatialWork = memo(function SpatialWork({
   tile,
   focused,
-  variant = "orb-work",
+  variant,
   register,
   onSelect,
   onHover,
-}: OrbWorkProps) {
-  const setButton = useCallback((el: HTMLButtonElement | null) => {
-    register(tile.key, el);
-  }, [register, tile.key]);
-
+}: SpatialWorkProps) {
+  const attach = useCallback(
+    (element: HTMLButtonElement | null) => {
+      register(tile.key, element);
+    },
+    [register, tile.key],
+  );
   return (
     <button
-      ref={setButton}
+      ref={attach}
       type="button"
       className={`canvas-work ${variant}${focused ? " is-focused" : ""}`}
       data-tile-key={tile.key}

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef } from "react";
+import { useImperativeHandle, useLayoutEffect, useRef } from "react";
 import type { GalleryView } from "@/components/GalleryHeader";
 import { works } from "@/data/works";
 import { ORB_PERSPECTIVE } from "@/lib/orbLayout";
@@ -27,7 +27,6 @@ export type TransitionStageHandle = {
     viewport: Viewport,
   ) => void;
   captureSnapshot: () => PieceRect[] | null;
-  registerPieces: (pieces: PieceRect[]) => void;
   finish: () => void;
   isActive: () => boolean;
 };
@@ -50,7 +49,7 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
   const runningRef = useRef<Running | null>(null);
   const rafRef = useRef<number | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (viewport) viewportRef.current = viewport;
   }, [viewport]);
 
@@ -91,8 +90,7 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
   const finishActive = (activeHandle: GalleryViewHandle) => {
     stopLoop();
     runningRef.current = null;
-    activeHandle.setTransitionActive(false);
-    activeHandle.onTransitionComplete();
+    activeHandle.reveal();
     rendererRef.current?.clear();
     if (canvasRef.current) canvasRef.current.style.opacity = "0";
   };
@@ -164,7 +162,6 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
       }
 
       registerFromPieces(targets);
-      activeHandle.setTransitionActive(true);
 
       const plan = buildEntryChoreography(targets, vp, works, toView);
       const uniqueWorkIds = Array.from(new Set(targets.map((t) => t.workId)));
@@ -184,7 +181,6 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
       registerFromPieces(sources);
       registerFromPieces(targets);
 
-      activeHandle.setTransitionActive(true);
       const plan = buildMorphChoreography(sources, targets, vp, fromView, toView);
       runningRef.current = { plan, activeHandle, progress: 0 };
 
@@ -208,10 +204,6 @@ export function TransitionStage({ stageRef, viewport }: TransitionStageProps) {
       const liveTargets = run.activeHandle.getTargets();
       registerFromPieces(liveTargets);
       return captureMidFlight(run.plan, run.progress, liveTargets, size);
-    },
-
-    registerPieces(pieces) {
-      registerFromPieces(pieces);
     },
 
     finish() {

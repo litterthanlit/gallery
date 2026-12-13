@@ -47,16 +47,16 @@ export function centerOf(work: PlacedWork): { x: number; y: number } {
 export type NavDirection = "left" | "right" | "up" | "down";
 
 /** Nearest piece in a compass direction from `fromId` (half-plane + axis weight). */
-export function findNeighbor(
-  placed: PlacedWork[],
+export function findNeighbor<T extends PlacedWork>(
+  placed: T[],
   fromId: string,
   direction: NavDirection,
-): PlacedWork | null {
+): T | null {
   const from = placed.find((work) => work.id === fromId);
   if (!from) return null;
   const origin = centerOf(from);
 
-  let best: PlacedWork | null = null;
+  let best: T | null = null;
   let bestScore = Infinity;
 
   for (const candidate of placed) {

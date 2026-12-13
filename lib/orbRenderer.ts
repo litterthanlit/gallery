@@ -16,8 +16,8 @@ export type OrbPiece = {
   /** Tile-local CSS pixels (centred) to view space: the whole CSS transform chain. */
   matrix: Float32Array;
   /** Laid-out size in tile-local pixels. */
-  width: number;
-  height: number;
+  localWidth: number;
+  localHeight: number;
   /** Curvature (1 / radius) across and down the piece, in tile-local pixels. */
   curveX: number;
   curveY: number;
@@ -262,15 +262,14 @@ function drawScene(gpu: Gpu, canvas: HTMLCanvasElement, scene: OrbScene): void {
   gl.activeTexture(gl.TEXTURE0);
 
   // Back to front, so the faint far side blends under the front.
-  const pieces = scene.pieces
-    .filter((piece) => piece.opacity > 0.001)
-    .sort((a, b) => a.matrix[14]! - b.matrix[14]!);
+  const pieces = scene.pieces.sort((a, b) => a.matrix[14]! - b.matrix[14]!);
   for (const piece of pieces) {
+    if (piece.opacity <= 0.001) continue;
     const texture = textureFor(gpu, piece.image);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.uniform1i(uniforms.u_loaded!, texture ? 1 : 0);
     gl.uniformMatrix4fv(uniforms.u_matrix!, false, piece.matrix);
-    gl.uniform2f(uniforms.u_size!, piece.width, piece.height);
+    gl.uniform2f(uniforms.u_size!, piece.localWidth, piece.localHeight);
     gl.uniform2f(uniforms.u_curve!, piece.curveX, piece.curveY);
     gl.uniform1f(uniforms.u_opacity!, piece.opacity);
     gl.drawElements(gl.TRIANGLES, gpu.indexCount, gl.UNSIGNED_SHORT, 0);
